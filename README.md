@@ -94,4 +94,5 @@ uv venv -p 3.10 && uv pip install ehforwarderbot \
 ## Credits
 
 `efb_qzone/qzone_faces.json` maps QQ Zone face codes to QQ faces. It comes from
-[koishijs/QFace](https://github.com/koishijs/QFace) (MIT License, Copyright (c) 2020-present Shigma).
+[koishijs/QFace](https://github.com/koishijs/QFace) (MIT License, Copyright (c) 2020-present Shigma); its license
+notice is in [LICENSE](LICENSE).
