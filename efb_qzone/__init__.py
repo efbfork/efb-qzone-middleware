@@ -1,0 +1,42 @@
+"""EFB middleware that mirrors the QQ Zone friend feed into a Telegram forum group, one topic per poster.
+
+It runs inside the EFB process next to EFB Telegram Master (ETM) and the QQ plugin: it reads the feed through the QQ
+client's ``get_qzone_feeds`` action, keeps every row in ETM's database, and posts through ETM's main bot.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+
+from ehforwarderbot import Message, utils
+from ehforwarderbot.middleware import Middleware
+from ehforwarderbot.types import InstanceID, ModuleID
+from ruamel.yaml import YAML
+
+from .mirror import Mirror
+
+__version__ = "0.1.0"
+
+log = logging.getLogger(__name__)
+
+
+class QzoneMirrorMiddleware(Middleware):
+    """Passes every message through unchanged; only starts the mirror."""
+
+    middleware_id = ModuleID("qzone.mirror")
+    middleware_name = "QQ Zone Mirror"
+    __version__ = __version__
+
+    def __init__(self, instance_id: InstanceID | None = None):
+        super().__init__(instance_id)
+        path = utils.get_config_path(self.middleware_id)
+        config = (YAML(typ="safe").load(path) if path.exists() else None) or {}
+        if not config.get("enabled", True) or not config.get("chat"):
+            log.info("QQ Zone mirror: turned off or no chat in %s; staying idle", path)
+            return
+        self.mirror = Mirror(int(config["chat"]), int(config.get("poll_interval", 600)))
+        threading.Thread(target=self.mirror.run, name="qzone mirror", daemon=True).start()
+
+    def process_message(self, message: Message) -> Message | None:
+        return message

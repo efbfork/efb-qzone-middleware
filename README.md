@@ -1,0 +1,96 @@
+# efb-qzone-middleware
+
+EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group, with one topic per poster.
+
+- Reads the feed through the QQ client's `get_qzone_feeds` action, using your own QQ login. The first run reads the
+  whole feed back to its end. After that, it reads from the newest post until it reaches posts it already has, every
+  `poll_interval` seconds. Pages are read 10 seconds apart.
+- Stores every post (its raw JSON plus key, poster and time) in three tables in ETM's database, through ETM's own
+  database connection. Where reading stopped is saved with each page, so a restart carries on from there.
+- After the first full read, it posts the stored posts oldest first. Each post is one Telegram rich message: text,
+  QQ faces (as the custom emoji the QQ plugin uses, or as emoji or `/name`), pictures and videos, shared links, and
+  reposts shown as a quote with the original poster's name. Messages are sent 4 seconds apart.
+- Each poster gets a topic named after their nickname, created with their first post and renamed when the nickname
+  changes. The topic's first message is pinned. It shows their avatar, nickname, QQ number and a link to the bridged
+  chat with them, or says that there is none.
+- If Telegram cannot fetch a picture or video from QQ, the plugin downloads it and uploads it instead. A file that
+  cannot be downloaded is left out, with a note in the message. If Telegram still refuses the message, it is sent as
+  text only.
+- Every message the plugin bridges passes through unchanged.
+
+## Requirements
+
+- Python 3.10 or newer, ehforwarderbot 2.1.1 or newer.
+- ETM from the [Ovler-Young fork](https://github.com/Ovler-Young/efb-telegram-master), branch `dev`. The plugin
+  uses ETM's database models and connection handling and posts through ETM's main bot, so the ETM release on PyPI
+  does not work.
+- The QQ plugin (`milkice.qq`), connected to a go-cqhttp build that has the `get_qzone_feeds` action
+  ([Ovler-Young/go-cqhttp](https://github.com/Ovler-Young/go-cqhttp), `09eba08` or newer).
+- A Telegram forum group in which ETM's main bot is an admin that can manage topics and pin messages.
+
+## Install
+
+Install into the same Python environment that runs EFB:
+
+```bash
+uv pip install --python /path/to/efb-venv/bin/python \
+    git+https://github.com/efbfork/efb-qzone-middleware
+```
+
+## Configure
+
+Create `<EFB data dir>/profiles/<profile>/qzone.mirror/config.yaml` (usually
+`~/.ehforwarderbot/profiles/default/qzone.mirror/config.yaml`):
+
+```yaml
+chat: -1001234567890   # the forum group to post in
+poll_interval: 600     # seconds between reads of new posts
+enabled: true
+```
+
+Only `chat` is required. The other values above are the defaults.
+
+## Enable
+
+Add `qzone.mirror` to `middlewares` in the profile's `config.yaml` and restart EFB:
+
+```yaml
+middlewares:
+  - qzone.mirror
+```
+
+The plugin starts a minute after EFB does. No post is sent until the first full read of the feed has finished.
+
+## Disable
+
+Set `enabled: false`, or remove `qzone.mirror` from `middlewares`, and restart EFB. The stored posts stay in the
+database.
+
+## Tables
+
+| Table | Holds |
+|---|---|
+| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id` once it is posted, `error` if Telegram refused it |
+| `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, and `intro_id`, the pinned first message |
+| `qzone_fetch` | One row: the saved `cursor` and `stop_at` of the read under way, and `backfilled` once the first full read is done |
+
+The plugin creates the tables on start if they are missing. With EFB stopped you can:
+
+- send the posts Telegram refused again: `UPDATE qzone_post SET error = NULL WHERE error IS NOT NULL;`
+- end the first full read where it is: `UPDATE qzone_fetch SET backfilled = TRUE, cursor = NULL, stop_at = NULL;`
+- move a poster to a new topic (for example after deleting theirs): `DELETE FROM qzone_author WHERE uin = <QQ number>;`
+
+## Tests
+
+The tests build ETM's real tables in SQLite and fake only the QQ client and the Telegram bot.
+
+```bash
+uv venv -p 3.10 && uv pip install ehforwarderbot \
+    git+https://github.com/Ovler-Young/efb-telegram-master@dev -e '.[tests]'
+.venv/bin/python -m pytest
+```
+
+## Credits
+
+`efb_qzone/qzone_faces.json` maps QQ Zone face codes to QQ faces. It comes from
+[koishijs/QFace](https://github.com/koishijs/QFace) (MIT License, Copyright (c) 2020-present Shigma).

@@ -1,0 +1,275 @@
+"""The plugin against ETM's own tables on SQLite, with the QQ client and Telegram faked at their edges.
+
+Feed rows are synthetic and shaped like the real ones (field paths of the friend feed); no real data is used.
+"""
+
+import asyncio
+import itertools
+import threading
+from types import SimpleNamespace
+
+import pytest
+from efb_telegram_master.db import ChatAssoc, SlaveChatInfo, TopicAssoc, database
+from peewee import SqliteDatabase
+from telegram import InputFile
+from telegram.error import BadRequest
+
+from efb_qzone import mirror as mirror_module
+from efb_qzone.mirror import Mirror
+from efb_qzone.models import QzoneAuthor, QzonePost, create_tables
+from efb_qzone.render import render
+
+CHAT = -1001234567890
+FACES = {5: {"custom_emoji_id": "5000", "emoji": "😢"}}
+
+
+class Crash(BaseException):
+    """Stands for the process dying."""
+
+
+def picture(number: int) -> dict:
+    url = f"https://m.qpic.cn/psc?/A/P{number}/b&ek=1"
+    return {"photourl": {size: {"url": f"{url}&s={size}"} for size in ("0", "1", "11", "14")}, "type": 1}
+
+
+def row(cell: str, uin: int, nick: str, time: int, text: str | None = None, pictures: int = 0, **extra) -> dict:
+    post = {
+        "comm": {"appid": 311, "subid": 0, "time": time, "ugckey": f"{uin}_311_{cell}_", "feedskey": f"311_0_{cell}"},
+        "userinfo": {"user": {"uin": uin, "nickname": nick, "timestamp": time, "logo": ""}},
+        "id": {"cellid": cell},
+    }
+    if text is not None:
+        post["summary"] = {"summary": text, "hasmore": 0, "more_info": ""}
+    if pictures:
+        post["pic"] = {"picdata": [picture(number) for number in range(pictures)], "uploadnum": pictures}
+    return post | extra
+
+
+A0 = row("a0", 10001, "昵称A", 50, "A 的第一条")
+C1 = row("c1", 10003, "昵称C", 100, "C 的说说")
+A2 = row("a2", 10001, "昵称A", 200, "A 的第二条")
+B3 = row("b3", 10002, "昵称B", 300, "B 的说说")
+
+
+class FakeQQ:
+    """The QQ client: ``coolq_api_query`` runs on the client's own event loop, as in the QQ plugin."""
+
+    def __init__(self, pages: dict[str, tuple[list[dict], str]]):
+        self.pages, self.calls = pages, []
+        self.loop = asyncio.new_event_loop()
+        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+
+    async def coolq_api_query(self, action: str, attach_info: str) -> dict:
+        assert action == "get_qzone_feeds"
+        self.calls.append(attach_info)
+        rows, cursor = self.pages[attach_info]
+        return {
+            "ret": 0,
+            "code": 0,
+            "message": "",
+            "data": {"vFeeds": rows, "attachinfo": cursor, "hasmore": int(bool(cursor))},
+        }
+
+    def qq_face_map(self) -> dict:
+        return FACES
+
+
+class FakeBot:
+    """ETM's bot manager (topics and pins) and its main bot (rich messages)."""
+
+    def __init__(self):
+        self._bot = self
+        self.ids = itertools.count(1000)
+        self.log: list[tuple] = []
+        self.crash_at: int | None = None
+        self.refuse_urls = False
+
+    @property
+    def sends(self) -> list[tuple]:
+        return [entry for entry in self.log if entry[0] == "send"]
+
+    def create_forum_topic(self, chat_id, name):
+        thread = next(self.ids)
+        self.log.append(("topic", thread, name))
+        return SimpleNamespace(message_thread_id=thread)
+
+    def edit_forum_topic(self, chat_id, message_thread_id, name):
+        self.log.append(("rename", message_thread_id, name))
+
+    def pin_chat_message(self, chat_id, message_id, disable_notification):
+        self.log.append(("pin", message_id))
+
+    def do_api_request(self, endpoint, api_kwargs, read_timeout, write_timeout):
+        assert endpoint == "sendRichMessage" and api_kwargs["chat_id"] == CHAT
+        rich = api_kwargs["rich_message"]
+        if self.refuse_urls and any(item["media"]["media"].startswith("https://") for item in rich.get("media", [])):
+            raise BadRequest("Rich_message_photo_no_media_found")
+        if self.crash_at == len(self.sends):
+            raise Crash
+        files = {key: value for key, value in api_kwargs.items() if isinstance(value, InputFile)}
+        message_id = next(self.ids)
+        self.log.append(("send", api_kwargs["message_thread_id"], message_id, rich, files))
+        return {"message_id": message_id}
+
+
+@pytest.fixture
+def etm(tmp_path, monkeypatch):
+    monkeypatch.setattr(mirror_module, "SEND_INTERVAL", 0)
+    database.initialize(SqliteDatabase(str(tmp_path / "tgdata.db")))
+    database.create_tables([ChatAssoc, SlaveChatInfo, TopicAssoc])
+    create_tables()
+    TopicAssoc.create(topic_chat_id="-1009876543210", message_thread_id="77", slave_uid="milkice.qq private_10001")
+    ChatAssoc.create(master_uid="blueset.telegram -1001112223334", slave_uid="milkice.qq private_10003")
+    SlaveChatInfo.create(
+        slave_channel_id="milkice.qq",
+        slave_channel_emoji="Q",
+        slave_chat_uid="private_10003",
+        slave_chat_name="昵称C",
+        slave_chat_alias="C 的备注",
+        slave_chat_type="Private",
+    )
+    yield
+    database.close()
+
+
+def drain(mirror: Mirror) -> None:
+    while mirror.fetch_page():
+        pass
+    while mirror.send_next():
+        pass
+
+
+def sent_texts(bot: FakeBot) -> list[str]:
+    """The post texts in the order they were sent; first messages of topics are left out."""
+    texts = [A0, C1, A2, B3]
+    return [
+        post["summary"]["summary"]
+        for _, _, _, rich, _ in bot.sends
+        for post in texts
+        if post["summary"]["summary"] in rich["html"]
+    ]
+
+
+def test_backfill_stores_every_row_then_sends_oldest_first(etm):
+    qq = FakeQQ({"": ([B3, A2], "c2"), "c2": ([A2, C1], "c3"), "c3": ([A0], "")})  # A2 comes again on page 2
+    bot = FakeBot()
+    mirror = Mirror(CHAT, 600, bot, qq)
+
+    assert mirror.fetch_page()
+    assert not mirror.send_next()  # nothing is sent before the whole feed is stored
+    drain(mirror)
+
+    assert qq.calls == ["", "c2", "c3"]
+    assert QzonePost.select().count() == 4
+    assert sent_texts(bot) == ["A 的第一条", "C 的说说", "A 的第二条", "B 的说说"]
+    assert [entry[2] for entry in bot.log if entry[0] == "topic"] == ["昵称A", "昵称C", "昵称B"]
+    assert all(post.message_id for post in QzonePost.select())
+
+    intros = {}
+    for _, thread, name in [entry for entry in bot.log if entry[0] == "topic"]:
+        first = next(entry for entry in bot.sends if entry[1] == thread)
+        assert ("pin", first[2]) in bot.log
+        avatar = first[3]["media"][0]["media"]["media"]
+        assert f"<h3>{name}</h3>" in first[3]["html"] and avatar.startswith("https://q1.qlogo.cn/")
+        intros[name] = first[3]["html"]
+    assert '<a href="https://t.me/c/9876543210/77">聊天</a>' in intros["昵称A"]  # its topic
+    assert '<a href="https://t.me/c/1112223334">C 的备注</a>' in intros["昵称C"]  # its linked group
+    assert "没有找到和 TA 的聊天" in intros["昵称B"] and "QQ：10002" in intros["昵称B"]
+
+
+def test_restart_resumes_reading_and_sending(etm):
+    pages = {"": ([B3, A2], "c2"), "c2": ([C1], "c3"), "c3": ([A0], "")}
+    qq = FakeQQ(pages)
+    assert Mirror(CHAT, 600, FakeBot(), qq).fetch_page()
+
+    bot = FakeBot()
+    bot.crash_at = 3  # after A's first message, A's post and C's first message
+    mirror = Mirror(CHAT, 600, bot, qq)  # a new process
+    with pytest.raises(Crash):
+        drain(mirror)
+    assert qq.calls == ["", "c2", "c3"]  # went on from the saved cursor
+
+    bot.crash_at = None
+    drain(Mirror(CHAT, 600, bot, qq))
+
+    assert sent_texts(bot) == ["A 的第一条", "C 的说说", "A 的第二条", "B 的说说"]
+    assert len([entry for entry in bot.log if entry[0] == "topic"]) == 3
+    assert len(bot.sends) == 3 + 4  # one first message per topic, then each post once
+
+
+def test_later_passes_read_new_posts_until_stored_ones_and_follow_renames(etm):
+    qq = FakeQQ({"": ([A2], "c2"), "c2": ([A0], "")})
+    bot = FakeBot()
+    mirror = Mirror(CHAT, 600, bot, qq)
+    drain(mirror)
+    qq.calls.clear()
+
+    renamed = [row(f"n{n}", 10001, "新昵称", 200 + n * 50, f"新的第 {n} 条") for n in (1, 2, 3)]
+    qq.pages = {"": ([renamed[2], renamed[1]], "n2"), "n2": ([renamed[0], A2], "n3")}
+    drain(mirror)
+    assert qq.calls == ["", "n2"]  # stopped at the page that reached the stored posts
+
+    drain(mirror)
+    assert qq.calls == ["", "n2", ""]  # the newest page already reaches them
+
+    texts = [rich["html"] for _, _, _, rich, _ in bot.sends]
+    assert [next(i for i, html in enumerate(texts) if f"新的第 {n} 条" in html) for n in (1, 2, 3)] == [3, 4, 5]
+    (thread,) = [entry[1] for entry in bot.log if entry[0] == "topic"]
+    assert [entry for entry in bot.log if entry[0] == "rename"] == [("rename", thread, "新昵称")]
+    assert QzoneAuthor.get_by_id(10001).name == "新昵称"
+
+
+def test_repost_quotes_the_original_with_its_author_and_faces():
+    original = {
+        "cell_comm": {"appid": 311, "subid": 0, "time": 40, "ugckey": "10002_311_orig_"},
+        "cell_userinfo": {"user": {"uin": 10002, "nickname": "原作者"}},
+        "cell_id": {"cellid": "orig"},
+        "cell_summary": {"summary": "：原文[em]e400867[/em][em]e401836[/em]"},
+        "cell_pic": {"picdata": [picture(0), picture(1)], "uploadnum": 12},
+    }
+    post = row("r1", 10001, "昵称A", 60, "转发[em]e105[/em] @{uin:10009,nick:被提及者}//：中间的话", original=original)
+    post["comm"].update(subid=5, orglikekey="http://user.qzone.qq.com/10002/mood/orig")
+
+    html, media = render(post, FACES)
+    assert html == (
+        '<p>转发<tg-emoji emoji-id="5000">😢</tg-emoji> <b>＠被提及者</b>//：中间的话</p>'
+        "<blockquote>原文😭[表情]<cite>原作者</cite></blockquote>"
+        '<tg-collage><img src="tg://photo?id=o0"/><img src="tg://photo?id=o1"/></tg-collage>'
+        "<p><i>共 12 张照片，动态里只有前 2 张</i></p>"
+    )
+    assert [(item.id, item.kind, item.url) for item in media] == [
+        ("o0", "photo", "https://m.qpic.cn/psc?/A/P0/b&ek=1&s=1"),
+        ("o1", "photo", "https://m.qpic.cn/psc?/A/P1/b&ek=1&s=1"),
+    ]
+    assert "<tg-emoji" not in render(post, FACES, plain=True)[0] and "😢" in render(post, FACES, plain=True)[0]
+
+    hidden = {"cell_comm": {"appid": 311, "time": 0}, "cell_id": {"cellid": "x"}, "cell_summary": {"summary": "不可见"}}
+    placeholder = row("r2", 10001, "昵称A", 70, original=hidden)
+    placeholder["comm"]["orglikekey"] = "http://user.qzone.qq.com/10002/mood/x"
+    assert render(placeholder, FACES)[0] == "<blockquote>不可见<cite>QQ 10002</cite></blockquote>"
+
+
+def test_share_album_and_video_rows():
+    card = {"title": "标题<1>", "summary": "1播放", "actionturl": "https://m.q.qq.com/a/s/x", "picdata": picture(0)}
+    share = row("s1", 10001, "昵称A", 1, cell_left_thumb=card)
+    assert render(share, {})[0] == (
+        '<h3><a href="https://m.q.qq.com/a/s/x">标题&lt;1&gt;</a></h3><p>1播放</p><img src="tg://photo?id=c0"/>'
+    )
+    album = row("al", 10001, "昵称A", 1, "描述", 1, remark={"remark": "上传了1张照片到相册《册》"})
+    assert render(album, {})[0] == '<p><i>上传了1张照片到相册《册》</i></p><p>描述</p><img src="tg://photo?id=p0"/>'
+    video = row("v1", 10001, "昵称A", 1, "看", video={"videourl": "https://photovideo.photo.qq.com/v.f20.mp4"})
+    html, media = render(video, {})
+    assert html == '<p>看</p><video src="tg://video?id=v0"></video>' and media[0].kind == "video"
+
+
+def test_media_telegram_cannot_fetch_are_uploaded_or_left_out(etm, monkeypatch):
+    monkeypatch.setattr(mirror_module, "download", lambda url: None if "/P1/" in url else b"picture")
+    bot = FakeBot()
+    bot.refuse_urls = True
+    drain(Mirror(CHAT, 600, bot, FakeQQ({"": ([row("m1", 10001, "昵称A", 1, "两张图", 2)], "")})))
+
+    intro, post = bot.sends
+    assert intro[3]["media"] == [{"id": "a0", "media": {"type": "photo", "media": "attach://a0"}}]
+    assert post[3]["media"] == [{"id": "p0", "media": {"type": "photo", "media": "attach://p0"}}]
+    assert list(post[4]) == ["p0"] and post[4]["p0"].filename == "p0.jpg"
+    assert post[3]["html"] == '<p>两张图</p><img src="tg://photo?id=p0"/><p><i>[1 个图片或视频无法加载]</i></p>'

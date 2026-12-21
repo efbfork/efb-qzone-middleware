@@ -1,0 +1,136 @@
+"""Turn a QQ Zone feed row into the HTML of a Telegram rich message (sendRichMessage)."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from html import escape
+from pathlib import Path
+
+# Qzone face code -> [QQ face id, or the emoji itself, and the face's name], from koishijs/QFace.
+FACES: dict[str, list[str]] = json.loads(Path(__file__).with_name("qzone_faces.json").read_text("utf-8"))
+TOKEN_RE = re.compile(r"\[em\]e(?P<code>\d+)\[/em\]|@\{uin:\d+,nick:(?P<nick>[^}]*)\}")
+AUTHOR_RE = re.compile(r"qzone\.qq\.com/(\d+)/")
+LONG_QUOTE = 300  # characters; a longer original is quoted collapsed
+
+
+@dataclass(frozen=True)
+class Media:
+    id: str  # names the media in the HTML and in the request
+    kind: str  # "photo" or "video"
+    url: str
+
+    def tag(self) -> str:
+        if self.kind == "photo":
+            return f'<img src="tg://photo?id={self.id}"/>'
+        return f'<video src="tg://video?id={self.id}"></video>'
+
+
+def text_html(text: str, faces: dict, plain: bool) -> str:
+    """Escape ``text`` and turn its faces and @-mentions into emoji and bold names."""
+    out, position = [], 0
+    for match in TOKEN_RE.finditer(text):
+        out.append(escape(text[position : match.start()]))
+        if match["code"]:
+            out.append(face_html(match["code"], faces, plain))
+        else:  # a full-width ＠, so that Telegram does not take the name for a Telegram username
+            out.append(f"<b>＠{escape(match['nick'])}</b>")
+        position = match.end()
+    out.append(escape(text[position:]))
+    return "".join(out).replace("\n", "<br/>")
+
+
+def face_html(code: str, faces: dict, plain: bool) -> str:
+    """The bridge's custom emoji for a QQ face, else its emoji or name; ``plain`` leaves out custom emoji."""
+    face, name = FACES.get(code, (None, "[表情]"))
+    if face is None:
+        return name
+    if not face.isdigit():
+        return face  # a Unicode emoji
+    custom = faces.get(int(face))
+    if custom is None:
+        return escape(name)
+    if plain:
+        return custom["emoji"]
+    return f'<tg-emoji emoji-id="{escape(custom["custom_emoji_id"])}">{custom["emoji"]}</tg-emoji>'
+
+
+def photos(picdata, prefix: str) -> list[Media]:
+    if isinstance(picdata, dict):  # a share card has one picture
+        picdata = [picdata]
+    items = []
+    for photo in picdata or []:
+        sizes = photo.get("photourl") or {}
+        url = (sizes.get("1") or sizes.get("0") or {}).get("url")  # "1" is full size on m.qpic.cn
+        if url:
+            items.append(Media(f"{prefix}{len(items)}", "photo", url))
+    return items
+
+
+def media_html(items: list[Media], dropped: frozenset[str]) -> str:
+    shown = [item.tag() for item in items if item.id not in dropped]
+    html = shown[0] if len(shown) == 1 else f"<tg-collage>{''.join(shown)}</tg-collage>" if shown else ""
+    lost = len(items) - len(shown)
+    return html + (f"<p><i>[{lost} 个图片或视频无法加载]</i></p>" if lost else "")
+
+
+def more_html(pic: dict | None) -> str:
+    """The feed gives at most 9 pictures; say so when the post has more."""
+    shown, total = len((pic or {}).get("picdata") or []), (pic or {}).get("uploadnum") or 0
+    return f"<p><i>共 {total} 张照片，动态里只有前 {shown} 张</i></p>" if total > shown else ""
+
+
+def render(post: dict, faces: dict, dropped: frozenset[str] = frozenset(), plain: bool = False):
+    """The HTML and its media for one feed row; ``dropped`` media show as a note, ``plain`` drops custom emoji."""
+    blocks: list[str] = []
+    media: list[Media] = []
+
+    def add_media(items: list[Media]) -> None:
+        media.extend(items)
+        blocks.append(media_html(items, dropped))
+
+    if remark := (post.get("remark") or {}).get("remark"):  # album uploads: "上传了1张照片到相册《…》"
+        blocks.append(f"<p><i>{escape(remark)}</i></p>")
+    if text := (post.get("summary") or {}).get("summary"):
+        blocks.append(f"<p>{text_html(text, faces, plain)}</p>")
+    if card := post.get("cell_left_thumb"):  # a shared link or mini-app card
+        title, url = escape(card.get("title") or ""), card.get("actionturl")
+        if title:
+            blocks.append(f'<h3><a href="{escape(url)}">{title}</a></h3>' if url else f"<h3>{title}</h3>")
+        if card.get("summary"):
+            blocks.append(f"<p>{escape(card['summary'])}</p>")
+        add_media(photos(card.get("picdata"), "c"))
+    video = post.get("video") or {}
+    add_media(
+        photos((post.get("pic") or {}).get("picdata"), "p")
+        + ([Media("v0", "video", video["videourl"])] if video.get("videourl") else [])
+    )
+    blocks.append(more_html(post.get("pic")))
+
+    original = post.get("original") or {}
+    if "cell_summary" in original or "cell_pic" in original:  # a repost: quote the original and its author
+        quote = ((original.get("cell_summary") or {}).get("summary") or "").removeprefix("：")
+        author = ((original.get("cell_userinfo") or {}).get("user") or {}).get("nickname")
+        if not author and (match := AUTHOR_RE.search((post.get("comm") or {}).get("orglikekey") or "")):
+            author = f"QQ {match[1]}"  # the original is not shown in the feed; only its author's number is
+        cite = f"<cite>{escape(author)}</cite>" if author else ""
+        tag = "blockquote expandable" if len(quote) > LONG_QUOTE else "blockquote"
+        blocks.append(f"<{tag}>{text_html(quote, faces, plain)}{cite}</blockquote>")
+        add_media(photos((original.get("cell_pic") or {}).get("picdata"), "o"))
+        blocks.append(more_html(original.get("cell_pic")))
+
+    html = "".join(blocks)
+    return html or "<p><i>[这条动态没有可以显示的内容]</i></p>", media
+
+
+def render_intro(
+    uin: int, name: str, link: tuple[str, str] | None, dropped: frozenset[str] = frozenset(), plain: bool = False
+):
+    """The first, pinned message of a poster's topic: avatar, nickname, QQ number and where the chat with them is."""
+    avatar = Media("a0", "photo", f"https://q1.qlogo.cn/g?b=qq&nk={uin}&s=640")
+    if link:
+        chat = f'<p>和 TA 的聊天：<a href="{escape(link[0])}">{escape(link[1])}</a></p>'
+    else:
+        chat = "<p>没有找到和 TA 的聊天。</p>"
+    return f"{media_html([avatar], dropped)}<h3>{escape(name)}</h3><p>QQ：{uin}</p>{chat}", [avatar]

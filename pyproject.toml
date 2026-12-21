@@ -1,0 +1,29 @@
+[project]
+name = "efb-qzone-middleware"
+version = "0.1.0"
+description = "Mirror the QQ Zone friend feed into a Telegram forum group, one topic per poster, for EFB Telegram Master."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+# Also needs efb-telegram-master (the Ovler-Young fork, see README); it is not on PyPI in that form.
+dependencies = ["ehforwarderbot>=2.1.1", "ruamel.yaml"]
+
+[project.optional-dependencies]
+tests = ["pytest"]
+
+[project.entry-points."ehforwarderbot.middleware"]
+"qzone.mirror" = "efb_qzone:QzoneMirrorMiddleware"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["efb_qzone*"]
+
+[tool.setuptools.package-data]
+efb_qzone = ["qzone_faces.json"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"

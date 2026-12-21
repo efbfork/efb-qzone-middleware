@@ -1,0 +1,322 @@
+"""Read the QQ Zone friend feed into ETM's database and post it, oldest first, in one forum topic per poster."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import json
+import logging
+import threading
+import time
+import urllib.request
+from functools import partial
+
+from efb_telegram_master.db import ChatAssoc, SlaveChatInfo, TopicAssoc, database
+from efb_telegram_master.db_runtime import connection_scope
+from ehforwarderbot import coordinator
+from peewee import fn
+from telegram import InputFile
+from telegram.error import BadRequest, RetryAfter
+
+from .models import QzoneAuthor, QzoneFetch, QzonePost, create_tables
+from .render import render, render_intro
+
+log = logging.getLogger(__name__)
+
+QQ_CHANNEL = "milkice.qq"
+START_DELAY = 60  # let ETM and the QQ client finish starting
+PAGE_DELAY = 10  # seconds between the pages of one pass; the feed is read with the user's own QQ login
+SEND_INTERVAL = 4  # seconds between messages; Telegram allows about 20 a minute in one group
+IDLE_DELAY = 30
+ERROR_DELAY = 60
+FEED_TIMEOUT = 90
+MAX_REFUSALS = 5  # refusals of one backfill page in a row before the backfill stops there
+MAX_MEDIA = 50 * 1024 * 1024  # bytes; larger pictures or videos are left out
+TOPIC_NAME_LIMIT = 128
+EXTENSIONS = {"photo": "jpg", "video": "mp4"}
+
+
+def download(url: str) -> bytes | None:
+    """The file, or None. urllib rather than httpx, which logs every URL it fetches."""
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(request, timeout=60) as response:
+            data = response.read(MAX_MEDIA + 1)
+    except Exception as error:  # noqa: BLE001 - a missing file becomes a note in the message
+        log.info("QQ Zone media could not be downloaded (%s)", type(error).__name__)
+        return None
+    return data if 0 < len(data) <= MAX_MEDIA else None
+
+
+def topic_name(nickname: str | None, uin: int) -> str:
+    name = (nickname or "").strip() or str(uin)
+    return name if len(name) <= TOPIC_NAME_LIMIT else name[: TOPIC_NAME_LIMIT - 1] + "…"
+
+
+class Mirror:
+    def __init__(self, chat: int, poll_interval: int, bot_manager=None, qq=None):
+        self.chat, self.poll_interval = chat, poll_interval
+        self._bot_manager, self._qq = bot_manager, qq
+        self.stopped = threading.Event()
+        self.last_send = 0.0
+        self.refusals = 0
+
+    @property
+    def bot_manager(self):
+        return self._bot_manager or coordinator.master.bot_manager
+
+    @property
+    def qq(self):
+        return self._qq or coordinator.slaves[QQ_CHANNEL].QQClient
+
+    def run(self) -> None:
+        if self.stopped.wait(START_DELAY):
+            return
+        try:
+            with connection_scope(database):
+                create_tables()
+        except Exception:
+            log.exception("QQ Zone mirror could not create its tables; staying idle")
+            return
+        threading.Thread(target=self.send_loop, name="qzone mirror send", daemon=True).start()
+        self.fetch_loop()
+
+    # Reading the feed
+
+    def fetch_loop(self) -> None:
+        while True:
+            try:
+                more = self.fetch_page()
+            except Exception:  # the QQ client is offline or restarting: try again later
+                log.warning("QQ Zone feed could not be read", exc_info=True)
+                more = False
+            if self.stopped.wait(PAGE_DELAY if more else self.poll_interval):
+                return
+
+    def feed(self, cursor: str) -> dict:
+        query = self.qq.coolq_api_query("get_qzone_feeds", attach_info=cursor)
+        answer = asyncio.run_coroutine_threadsafe(query, self.qq.loop).result(FEED_TIMEOUT)
+        if answer is None:
+            raise RuntimeError("the QQ client is not logged in")
+        return answer
+
+    def fetch_page(self) -> bool:
+        """Read and store one page; True while the pass under way has more pages to read.
+
+        The first pass reads back to the end of the feed. Every later pass starts at the newest post and ends at
+        the page that reaches the newest post stored before it began. The cursor is saved with each page, so a
+        restart goes on from the page it stopped at.
+        """
+        with connection_scope(database):
+            state = QzoneFetch.get_by_id(1)
+            if state.cursor is None:
+                state.cursor = ""
+                state.stop_at = QzonePost.select(fn.MAX(QzonePost.time)).scalar() if state.backfilled else None
+        answer = self.feed(state.cursor)
+        data = answer.get("data") if answer.get("code") == 0 else None
+        if not isinstance(data, dict):
+            self.refused(state, answer)
+            return False
+        self.refusals = 0
+        rows, cursor = data.get("vFeeds") or [], data.get("attachinfo") or ""
+        ended = None
+        if not rows:
+            ended = "no posts"
+        elif not data.get("hasmore"):
+            ended = "hasmore is off"
+        elif not cursor:
+            ended = "no cursor"
+        elif state.stop_at is not None and min(row["comm"]["time"] for row in rows) <= state.stop_at:
+            ended = "reached stored posts"
+        with connection_scope(database), database.atomic():
+            self.store(rows)
+            if ended and not state.backfilled:
+                self.log_backfill(ended)
+                state.backfilled = True
+            state.cursor, state.stop_at = (None, None) if ended else (cursor, state.stop_at)
+            state.save()
+        return ended is None
+
+    def refused(self, state: QzoneFetch, answer: dict) -> None:
+        self.refusals += 1
+        log.warning("QQ Zone refused the feed page (code %s: %s)", answer.get("code"), answer.get("message"))
+        if state.backfilled or not state.cursor or self.refusals < MAX_REFUSALS:
+            return
+        self.refusals = 0
+        with connection_scope(database):
+            self.log_backfill(f"{MAX_REFUSALS} refusals in a row")
+            state.backfilled, state.cursor = True, None
+            state.save()
+
+    @staticmethod
+    def store(rows: list[dict]) -> None:
+        records = []
+        for row in rows:
+            key = row["comm"].get("ugckey") or row["comm"].get("feedskey")
+            uin = ((row.get("userinfo") or {}).get("user") or {}).get("uin")
+            if key and uin:
+                raw = json.dumps(row, ensure_ascii=False)
+                records.append({"key": key, "uin": uin, "time": row["comm"]["time"], "raw": raw})
+        if records:
+            QzonePost.insert_many(records).on_conflict_ignore().execute()
+
+    @staticmethod
+    def log_backfill(reason: str) -> None:
+        oldest = QzonePost.select(fn.MIN(QzonePost.time)).scalar()
+        log.info(
+            "QQ Zone backfill finished (%s): %d posts stored, the oldest from %s",
+            reason,
+            QzonePost.select().count(),
+            datetime.datetime.fromtimestamp(oldest, datetime.timezone.utc).isoformat() if oldest else "none",
+        )
+
+    # Posting
+
+    def send_loop(self) -> None:
+        while True:
+            try:
+                delay = 0 if self.send_next() else IDLE_DELAY
+            except RetryAfter as error:
+                retry = error.retry_after
+                delay = retry.total_seconds() if isinstance(retry, datetime.timedelta) else float(retry)
+            except Exception:  # no connection, topic not created: try the same post again later
+                log.warning("QQ Zone post could not be sent; trying again later", exc_info=True)
+                delay = ERROR_DELAY
+            if self.stopped.wait(delay):
+                return
+
+    def send_next(self) -> bool:
+        """Send the oldest post not yet sent, once the backfill is done; False when there is none."""
+        with connection_scope(database):
+            if not QzoneFetch.get_by_id(1).backfilled:
+                return False
+            post = (
+                QzonePost.select()
+                .where(QzonePost.message_id.is_null(), QzonePost.error.is_null())
+                .order_by(QzonePost.time, QzonePost.id.desc())  # a page lists newest first
+                .first()
+            )
+        if post is None:
+            return False
+        row = json.loads(post.raw)
+        thread = self.topic(post.uin, row["userinfo"]["user"].get("nickname"))
+        try:
+            post.message_id = self.send_rich(thread, partial(render, row, self.qq.qq_face_map()))
+        except BadRequest as error:  # Telegram refuses this post for good: note why and go on
+            log.warning("QQ Zone post %s was refused: %s", post.key, error)
+            post.error = str(error)
+        with connection_scope(database):
+            post.save(only=[QzonePost.message_id, QzonePost.error])
+        return True
+
+    def topic(self, uin: int, nickname: str | None) -> int:
+        """The poster's topic: created with a pinned first message on their first post, renamed when they rename."""
+        name = topic_name(nickname, uin)
+        with connection_scope(database):
+            author = QzoneAuthor.get_or_none(QzoneAuthor.uin == uin)
+        if author is None:
+            self.pace()
+            topic = self.bot_manager.create_forum_topic(chat_id=self.chat, name=name)
+            with connection_scope(database):
+                author = QzoneAuthor.create(uin=uin, name=name, thread_id=topic.message_thread_id)
+        elif author.name != name:
+            self.rename(author, name)
+        if author.intro_id is None:
+            author.intro_id = self.send_rich(author.thread_id, partial(render_intro, uin, name, self.chat_link(uin)))
+            with connection_scope(database):
+                author.save()
+            try:
+                self.pace()
+                self.bot_manager.pin_chat_message(
+                    chat_id=self.chat, message_id=author.intro_id, disable_notification=True
+                )
+            except Exception as error:  # noqa: BLE001 - an unpinned first message is no reason to stop
+                log.warning("QQ Zone topic %s: its first message could not be pinned: %s", author.thread_id, error)
+        return author.thread_id
+
+    def rename(self, author: QzoneAuthor, name: str) -> None:
+        try:
+            self.pace()
+            self.bot_manager.edit_forum_topic(chat_id=self.chat, message_thread_id=author.thread_id, name=name)
+        except Exception as error:  # noqa: BLE001 - the old name stays; the next post tries again
+            if "Topic_not_modified" not in str(error):
+                log.warning("QQ Zone topic %s could not be renamed: %s", author.thread_id, error)
+                return
+        with connection_scope(database):
+            author.name = name
+            author.save()
+
+    @staticmethod
+    def chat_link(uin: int) -> tuple[str, str] | None:
+        """A link to the bridged chat with this QQ friend and its name, the way ETM routes the chat."""
+        slave = f"{QQ_CHANNEL} private_{uin}"
+        with connection_scope(database):
+            info = SlaveChatInfo.get_or_none(
+                SlaveChatInfo.slave_channel_id == QQ_CHANNEL,
+                SlaveChatInfo.slave_chat_uid == f"private_{uin}",
+                SlaveChatInfo.slave_chat_group_id.is_null(),
+            )
+            linked = ChatAssoc.select().where(ChatAssoc.slave_uid == slave).order_by(ChatAssoc.id).first()
+            chat = linked.master_uid.split(" ")[1] if linked else None
+            topics = TopicAssoc.select().where(TopicAssoc.slave_uid == slave)
+            topic = topics.where(TopicAssoc.topic_chat_id == chat) if chat else topics
+            topic = topic.order_by(TopicAssoc.id.desc()).first()
+        name = (info.slave_chat_alias or info.slave_chat_name) if info else "聊天"
+        if topic and topic.topic_chat_id.startswith("-100"):
+            return f"https://t.me/c/{topic.topic_chat_id[4:]}/{topic.message_thread_id}", name
+        if chat and chat.startswith("-100"):
+            return f"https://t.me/c/{chat[4:]}", name
+        return None
+
+    def send_rich(self, thread_id: int, build) -> int:
+        """Send ``build()`` as a rich message and return its id.
+
+        Telegram fetches the media from their URLs. If it cannot, they are downloaded and uploaded, leaving out
+        those that cannot be downloaded; if Telegram still refuses, the message goes without media or custom emoji.
+        """
+        html, media = build()
+        try:
+            return self._send(thread_id, html, [(item.id, item.kind, item.url) for item in media])
+        except BadRequest as error:
+            refused = error
+        if media:
+            files = {item.id: data for item in media if (data := download(item.url))}
+            html, _ = build(dropped=frozenset(item.id for item in media if item.id not in files))
+            uploads = [
+                (item.id, item.kind, InputFile(files[item.id], filename=f"{item.id}.{EXTENSIONS[item.kind]}"))
+                for item in media
+                if item.id in files
+            ]
+            try:
+                return self._send(thread_id, html, uploads)
+            except BadRequest as error:
+                refused = error
+        plain, _ = build(dropped=frozenset(item.id for item in media), plain=True)
+        if not media and plain == html:
+            raise refused
+        log.info("Sending a QQ Zone message without media or custom emoji after: %s", refused)
+        return self._send(thread_id, plain, [])
+
+    def _send(self, thread_id: int, html: str, media: list[tuple[str, str, str | InputFile]]) -> int:
+        """One sendRichMessage call. ETM queues no such call, so the main bot sends it directly, paced here."""
+        rich: dict = {"html": html}
+        files = {}
+        if media:
+            rich["media"] = []
+            for key, kind, source in media:
+                if isinstance(source, InputFile):  # uploaded as a part of the request named after the media
+                    files[key], source = source, f"attach://{key}"
+                rich["media"].append({"id": key, "media": {"type": kind, "media": source}})
+        self.pace()
+        message = self.bot_manager._bot.do_api_request(
+            "sendRichMessage",
+            api_kwargs={"chat_id": self.chat, "message_thread_id": thread_id, "rich_message": rich, **files},
+            read_timeout=120,
+            write_timeout=120,
+        )
+        return message["message_id"]
+
+    def pace(self) -> None:
+        """Space this plugin's calls into the group SEND_INTERVAL apart."""
+        self.stopped.wait(max(0.0, self.last_send + SEND_INTERVAL - time.monotonic()))
+        self.last_send = time.monotonic()
