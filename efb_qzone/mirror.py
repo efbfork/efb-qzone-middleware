@@ -99,7 +99,8 @@ class Mirror:
         query = self.qq.coolq_api_query("get_qzone_feeds", attach_info=cursor)
         try:
             answer = asyncio.run_coroutine_threadsafe(query, self.qq.loop).result(FEED_TIMEOUT)
-        except Exception as error:  # noqa: BLE001 - e.g. go-cqhttp's Failed on an HTTP error from QQ Zone
+        except Exception as error:  # e.g. go-cqhttp's Failed on an HTTP error from QQ Zone
+            log.debug("The QQ client failed to read a QQ Zone feed page", exc_info=True)
             return {"code": type(error).__name__, "message": str(error)}
         if answer is None:
             raise RuntimeError("the QQ client is not logged in")
