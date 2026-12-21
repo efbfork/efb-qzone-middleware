@@ -72,7 +72,7 @@ database.
 | Table | Holds |
 |---|---|
 | `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id` once it is posted, `error` if Telegram refused it |
-| `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, and `intro_id`, the pinned first message |
+| `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `intro_id`, the pinned first message, and `pinned` once Telegram has answered the pin |
 | `qzone_fetch` | One row: the saved `cursor` and `stop_at` of the read under way, and `backfilled` once the first full read is done |
 
 The plugin creates the tables on start if they are missing. With EFB stopped you can:

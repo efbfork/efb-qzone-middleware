@@ -234,13 +234,17 @@ class Mirror:
             author.intro_id = self.send_rich(author.thread_id, partial(render_intro, uin, name, self.chat_link(uin)))
             with connection_scope(database):
                 author.save()
+        if not author.pinned:  # a timeout or network error goes up: the post waits and the pin is tried again
+            self.pace()
             try:
-                self.pace()
                 self.bot_manager.pin_chat_message(
                     chat_id=self.chat, message_id=author.intro_id, disable_notification=True
                 )
-            except Exception as error:  # noqa: BLE001 - an unpinned first message is no reason to stop
+            except BadRequest as error:  # Telegram will not pin it: the posts go on without a pinned message
                 log.warning("QQ Zone topic %s: its first message could not be pinned: %s", author.thread_id, error)
+            author.pinned = True
+            with connection_scope(database):
+                author.save()
         return author.thread_id
 
     def rename(self, author: QzoneAuthor, name: str) -> None:

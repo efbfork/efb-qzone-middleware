@@ -12,7 +12,7 @@ import pytest
 from efb_telegram_master.db import ChatAssoc, SlaveChatInfo, TopicAssoc, database
 from peewee import SqliteDatabase
 from telegram import InputFile
-from telegram.error import BadRequest
+from telegram.error import BadRequest, TimedOut
 
 from efb_qzone import mirror as mirror_module
 from efb_qzone.mirror import Mirror
@@ -85,6 +85,7 @@ class FakeBot:
         self.log: list[tuple] = []
         self.crash_at: int | None = None
         self.refuse_urls = False
+        self.pin_errors: list[Exception] = []
 
     @property
     def sends(self) -> list[tuple]:
@@ -99,6 +100,8 @@ class FakeBot:
         self.log.append(("rename", message_thread_id, name))
 
     def pin_chat_message(self, chat_id, message_id, disable_notification):
+        if self.pin_errors:
+            raise self.pin_errors.pop(0)
         self.log.append(("pin", message_id))
 
     def do_api_request(self, endpoint, api_kwargs, read_timeout, write_timeout):
@@ -239,6 +242,20 @@ def test_a_saved_page_qzone_keeps_refusing_is_read_again_from_the_newest_post(et
 
     assert qq.calls == ["old"] * mirror_module.MAX_REFUSALS + ["", "fresh"]  # down to A2 again, not just to new2
     assert QzonePost.select().where(QzonePost.uin == 10002).count() == 2
+
+
+def test_a_pin_that_times_out_is_tried_again_before_the_post(etm):
+    bot = FakeBot()
+    bot.pin_errors = [TimedOut()]
+    mirror = Mirror(CHAT, 600, bot, FakeQQ({"": ([A0], "")}))
+    assert not mirror.fetch_page()
+    with pytest.raises(TimedOut):
+        mirror.send_next()
+    drain(mirror)
+
+    intro, post = bot.sends
+    assert [entry[0] for entry in bot.log] == ["topic", "send", "pin", "send"] and ("pin", intro[2]) in bot.log
+    assert "A 的第一条" in post[3]["html"]
 
 
 def test_repost_quotes_the_original_with_its_author_and_faces():

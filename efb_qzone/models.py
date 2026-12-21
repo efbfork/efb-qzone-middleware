@@ -28,6 +28,7 @@ class QzoneAuthor(BaseModel):
     name = TextField()  # the topic name last set
     thread_id = BigIntegerField()
     intro_id = BigIntegerField(null=True)  # the pinned first message
+    pinned = BooleanField(default=False)  # Telegram answered the pin of the first message (pinned, or refused)
 
     class Meta:
         table_name = "qzone_author"
