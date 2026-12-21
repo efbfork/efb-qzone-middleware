@@ -86,7 +86,7 @@ class FakeQQ:
 
 
 class FakeBot:
-    """ETM's bot manager (topics and pins) and its main bot (rich messages)."""
+    """ETM's bot manager (topics and pins) and its main bot (rich messages, sent or edited)."""
 
     def __init__(self):
         self._bot = self
@@ -114,10 +114,13 @@ class FakeBot:
         self.log.append(("pin", message_id))
 
     def do_api_request(self, endpoint, api_kwargs, read_timeout, write_timeout):
-        assert endpoint == "sendRichMessage" and api_kwargs["chat_id"] == CHAT
+        assert endpoint in ("sendRichMessage", "editMessageText") and api_kwargs["chat_id"] == CHAT
         rich = api_kwargs["rich_message"]
         if self.refuse_urls and any(item["media"]["media"].startswith("https://") for item in rich.get("media", [])):
             raise BadRequest("Rich_message_photo_no_media_found")
+        if endpoint == "editMessageText":
+            self.log.append(("edit", api_kwargs["message_id"], rich))
+            return {"message_id": api_kwargs["message_id"]}
         if self.crash_at == len(self.sends):
             raise Crash
         files = {key: value for key, value in api_kwargs.items() if isinstance(value, InputFile)}
@@ -237,6 +240,10 @@ def test_later_passes_read_new_posts_until_stored_ones_and_follow_renames(etm):
     (thread,) = [entry[1] for entry in bot.log if entry[0] == "topic"]
     assert [entry for entry in bot.log if entry[0] == "rename"] == [("rename", thread, "新昵称")]
     assert QzoneAuthor.get_by_id(10001).name == "新昵称"
+    kinds = [entry[0] for entry in bot.log]
+    assert kinds == ["topic", "send", "pin", "send", "send", "rename", "edit", "send", "send", "send"]
+    intro, edit = bot.sends[0], bot.log[kinds.index("edit")]
+    assert edit[1] == intro[2] and "<h3>昵称A</h3>" in intro[3]["html"] and "<h3>新昵称</h3>" in edit[2]["html"]
 
 
 @pytest.mark.parametrize("failure", [None, Failed("Return Code:100")], ids=["refused", "failed"])

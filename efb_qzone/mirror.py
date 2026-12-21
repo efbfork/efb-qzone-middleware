@@ -224,7 +224,8 @@ class Mirror:
         return True
 
     def topic(self, uin: int, nickname: str | None) -> int:
-        """The poster's topic: created with a pinned first message on their first post, renamed when they rename."""
+        """The poster's topic: created with a pinned first message on their first post. When they rename, the topic
+        and that message take the new name."""
         name = topic_name(nickname, uin)
         with connection_scope(database):
             author = QzoneAuthor.get_or_none(QzoneAuthor.uin == uin)
@@ -253,6 +254,7 @@ class Mirror:
         return author.thread_id
 
     def rename(self, author: QzoneAuthor, name: str) -> None:
+        """Rename the poster's topic and edit its first message to show the new name."""
         try:
             self.pace()
             self.bot_manager.edit_forum_topic(chat_id=self.chat, message_thread_id=author.thread_id, name=name)
@@ -260,6 +262,12 @@ class Mirror:
             if "Topic_not_modified" not in str(error):
                 log.warning("QQ Zone topic %s could not be renamed: %s", author.thread_id, error)
                 return
+        if author.intro_id is not None:  # a timeout or network error goes up: the post waits and this is tried again
+            build = partial(render_intro, author.uin, name, self.chat_link(author.uin))
+            try:
+                self.send_rich(author.thread_id, build, edit=author.intro_id)
+            except BadRequest as error:  # Telegram will not edit it, e.g. it was deleted: only the topic is renamed
+                log.warning("QQ Zone topic %s: its first message could not be edited: %s", author.thread_id, error)
         with connection_scope(database):
             author.name = name
             author.save()
@@ -294,15 +302,15 @@ class Mirror:
             return f"https://t.me/c/{chat[4:]}/{message.master_msg_id.split('.', 1)[1]}", name
         return None
 
-    def send_rich(self, thread_id: int, build) -> int:
-        """Send ``build()`` as a rich message and return its id.
+    def send_rich(self, thread_id: int, build, edit: int | None = None) -> int:
+        """Send ``build()`` as a rich message, or put it in place of the message ``edit``, and return its id.
 
         Telegram fetches the media from their URLs. If it cannot, they are downloaded and uploaded, leaving out
         those that cannot be downloaded; if Telegram still refuses, the message goes without media or custom emoji.
         """
         html, media = build()
         try:
-            return self._send(thread_id, html, [(item.id, item.kind, item.url) for item in media])
+            return self._send(thread_id, html, [(item.id, item.kind, item.url) for item in media], edit)
         except BadRequest as error:
             refused = error
         if media:
@@ -314,17 +322,18 @@ class Mirror:
                 if item.id in files
             ]
             try:
-                return self._send(thread_id, html, uploads)
+                return self._send(thread_id, html, uploads, edit)
             except BadRequest as error:
                 refused = error
         plain, _ = build(dropped=frozenset(item.id for item in media), plain=True)
         if not media and plain == html:
             raise refused
         log.info("Sending a QQ Zone message without media or custom emoji after: %s", refused)
-        return self._send(thread_id, plain, [])
+        return self._send(thread_id, plain, [], edit)
 
-    def _send(self, thread_id: int, html: str, media: list[tuple[str, str, str | InputFile]]) -> int:
-        """One sendRichMessage call. ETM queues no such call, so the main bot sends it directly, paced here."""
+    def _send(self, thread_id: int, html: str, media: list[tuple[str, str, str | InputFile]], edit: int | None) -> int:
+        """One sendRichMessage call, or editMessageText for ``edit``. ETM queues no such call, so the main bot makes
+        it directly, paced here."""
         rich: dict = {"html": html}
         files = {}
         if media:
@@ -334,9 +343,10 @@ class Mirror:
                     files[key], source = source, f"attach://{key}"
                 rich["media"].append({"id": key, "media": {"type": kind, "media": source}})
         self.pace()
+        where = {"message_id": edit} if edit else {"message_thread_id": thread_id}
         message = self.bot_manager._bot.do_api_request(
-            "sendRichMessage",
-            api_kwargs={"chat_id": self.chat, "message_thread_id": thread_id, "rich_message": rich, **files},
+            "editMessageText" if edit else "sendRichMessage",
+            api_kwargs={"chat_id": self.chat, **where, "rich_message": rich, **files},
             read_timeout=120,
             write_timeout=120,
         )
