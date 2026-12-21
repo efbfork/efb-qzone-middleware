@@ -317,6 +317,30 @@ def test_repost_quotes_the_original_with_its_author_and_faces():
     assert render(placeholder, FACES)[0] == "<blockquote>不可见<cite>QQ 10002</cite></blockquote>"
 
 
+def test_a_repost_of_pictures_only_is_sent_with_its_author_and_pictures_also_if_refused_before(etm, monkeypatch):
+    original = {
+        "cell_comm": {"appid": 311, "subid": 0, "time": 40},
+        "cell_id": {"cellid": "orig"},
+        "cell_userinfo": {"user": {"uin": 10002, "nickname": "原作者"}},
+        "cell_pic": {"picdata": [picture(0)], "uploadnum": 1},
+    }
+    repost = row("r3", 10001, "昵称A", 60, original=original)
+    html = '<blockquote>[图片]<cite>原作者</cite></blockquote><img src="tg://photo?id=o0"/>'
+    assert render(repost, FACES)[0] == html
+
+    bot = FakeBot()
+    mirror = Mirror(CHAT, 600, bot, FakeQQ({"": ([B3, repost], "")}))
+    assert not mirror.fetch_page()
+    for post, error in ((repost, "Rich_message_content_required"), (B3, "Message_too_long")):  # refused before
+        QzonePost.update(error=error).where(QzonePost.key == post["comm"]["ugckey"]).execute()
+    monkeypatch.setattr(mirror_module, "START_DELAY", 0)
+    mirror.fetch_loop = mirror.send_loop = lambda: None
+    mirror.run()  # a start sends again the posts refused as empty, and no other
+    drain(mirror)
+
+    assert [rich["html"] for _, _, _, rich, _ in bot.sends][1:] == [html]  # after the poster's first message
+
+
 def test_share_album_and_video_rows():
     card = {"title": "标题<1>", "summary": "1播放", "actionturl": "https://m.q.qq.com/a/s/x", "picdata": picture(0)}
     share = row("s1", 10001, "昵称A", 1, cell_left_thumb=card)

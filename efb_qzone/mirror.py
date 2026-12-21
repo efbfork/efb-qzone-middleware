@@ -75,8 +75,10 @@ class Mirror:
         try:
             with connection_scope(database):
                 create_tables()
+                # Reposts of pictures-only posts were refused as empty before their quote had text: send them again
+                QzonePost.update(error=None).where(QzonePost.error == "Rich_message_content_required").execute()
         except Exception:
-            log.exception("QQ Zone mirror could not create its tables; staying idle")
+            log.exception("QQ Zone mirror could not prepare its tables; staying idle")
             return
         threading.Thread(target=self.send_loop, name="qzone mirror send", daemon=True).start()
         self.fetch_loop()
