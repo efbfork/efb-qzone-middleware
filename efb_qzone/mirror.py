@@ -326,6 +326,8 @@ class Mirror:
             try:
                 return self._send(thread_id, html, uploads, edit)
             except BadRequest as error:
+                if edit and "not modified" in str(error):
+                    return edit
                 refused = error
         plain, _ = build(dropped=frozenset(item.id for item in media), plain=True)
         if not media and plain == html:
