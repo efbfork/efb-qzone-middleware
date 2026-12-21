@@ -333,7 +333,9 @@ class Mirror:
         plain, _ = build(dropped=frozenset(item.id for item in media), plain=True)
         if not media and plain == html:
             raise refused
-        log.info("Sending a QQ Zone message without media or custom emoji after: %s", refused)
+        log.info(
+            "%s a QQ Zone message without media or custom emoji after: %s", "Editing" if edit else "Sending", refused
+        )
         return self._send(thread_id, plain, [], edit)
 
     def _send(self, thread_id: int, html: str, media: list[tuple[str, str, str | InputFile]], edit: int | None) -> int:
