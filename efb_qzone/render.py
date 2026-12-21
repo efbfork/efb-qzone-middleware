@@ -116,7 +116,8 @@ def render(post: dict, faces: dict, dropped: frozenset[str] = frozenset(), plain
             author = f"QQ {match[1]}"  # the original is not shown in the feed; only its author's number is
         cite = f"<cite>{escape(author)}</cite>" if author else ""
         tag = "blockquote expandable" if len(quote) > LONG_QUOTE else "blockquote"
-        blocks.append(f"<{tag}>{text_html(quote, faces, plain)}{cite}</blockquote>")
+        body = text_html(quote, faces, plain) if quote.strip() else "[图片]"  # Telegram refuses a quote without text
+        blocks.append(f"<{tag}>{body}{cite}</blockquote>")
         add_media(photos((original.get("cell_pic") or {}).get("picdata"), "o"))
         blocks.append(more_html(original.get("cell_pic")))
 

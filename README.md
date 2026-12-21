@@ -76,7 +76,8 @@ database.
 | `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `intro_id`, the pinned first message, and `pinned` once Telegram has answered the pin |
 | `qzone_fetch` | One row: the saved `cursor` and `stop_at` of the read under way, and `backfilled` once the first full read is done |
 
-The plugin creates the tables on start if they are missing. With EFB stopped you can:
+The plugin creates the tables on start if they are missing, and sends again the posts Telegram refused as empty
+(`error` is `Rich_message_content_required`). With EFB stopped you can:
 
 - send the posts Telegram refused again: `UPDATE qzone_post SET error = NULL WHERE error IS NOT NULL;`
 - end the first full read where it is: `UPDATE qzone_fetch SET backfilled = TRUE, cursor = NULL, stop_at = NULL;`
