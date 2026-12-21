@@ -259,7 +259,7 @@ class Mirror:
         try:
             self.pace()
             self.bot_manager.edit_forum_topic(chat_id=self.chat, message_thread_id=author.thread_id, name=name)
-        except Exception as error:  # noqa: BLE001 - the old name stays; the next post tries again
+        except BadRequest as error:  # a timeout or network error goes up: the post waits and the rename is tried again
             if "Topic_not_modified" not in str(error):
                 log.warning("QQ Zone topic %s could not be renamed: %s", author.thread_id, error)
                 return
