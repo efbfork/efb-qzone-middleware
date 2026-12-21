@@ -62,6 +62,8 @@ class FakeQQ:
     async def coolq_api_query(self, action: str, attach_info: str) -> dict:
         assert action == "get_qzone_feeds"
         self.calls.append(attach_info)
+        if attach_info not in self.pages:  # QQ Zone refuses a page it no longer knows
+            return {"ret": 0, "code": -10001, "message": "refused", "data": {}}
         rows, cursor = self.pages[attach_info]
         return {
             "ret": 0,
@@ -217,6 +219,24 @@ def test_later_passes_read_new_posts_until_stored_ones_and_follow_renames(etm):
     (thread,) = [entry[1] for entry in bot.log if entry[0] == "topic"]
     assert [entry for entry in bot.log if entry[0] == "rename"] == [("rename", thread, "新昵称")]
     assert QzoneAuthor.get_by_id(10001).name == "新昵称"
+
+
+def test_a_saved_page_qzone_keeps_refusing_is_read_again_from_the_newest_post(etm):
+    qq = FakeQQ({"": ([A2], "c2"), "c2": ([A0], "")})
+    drain(Mirror(CHAT, 600, FakeBot(), qq))
+    new1, new2 = (row(f"n{n}", 10002, "昵称B", 300 + n, f"新的第 {n} 条") for n in (1, 2))
+    qq.pages = {"": ([new2], "old")}
+    assert Mirror(CHAT, 600, FakeBot(), qq).fetch_page()  # the process stops after this page
+
+    qq.pages = {"": ([new2], "fresh"), "fresh": ([new1, A2], "")}  # the saved "old" is no longer known
+    qq.calls.clear()
+    mirror = Mirror(CHAT, 600, FakeBot(), qq)
+    for _ in range(mirror_module.MAX_REFUSALS):
+        assert not mirror.fetch_page()
+    drain(mirror)
+
+    assert qq.calls == ["old"] * mirror_module.MAX_REFUSALS + ["", "fresh"]  # down to A2 again, not just to new2
+    assert QzonePost.select().where(QzonePost.uin == 10002).count() == 2
 
 
 def test_repost_quotes_the_original_with_its_author_and_faces():

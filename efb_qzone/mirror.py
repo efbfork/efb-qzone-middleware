@@ -30,7 +30,7 @@ SEND_INTERVAL = 4  # seconds between messages; Telegram allows about 20 a minute
 IDLE_DELAY = 30
 ERROR_DELAY = 60
 FEED_TIMEOUT = 90
-MAX_REFUSALS = 5  # refusals of one backfill page in a row before the backfill stops there
+MAX_REFUSALS = 5  # refusals of one saved page in a row before it is given up
 MAX_MEDIA = 50 * 1024 * 1024  # bytes; larger pictures or videos are left out
 TOPIC_NAME_LIMIT = 128
 EXTENSIONS = {"photo": "jpg", "video": "mp4"}
@@ -138,14 +138,20 @@ class Mirror:
         return ended is None
 
     def refused(self, state: QzoneFetch, answer: dict) -> None:
+        """Give up a saved page refused MAX_REFUSALS times in a row: the first pass ends there, a later pass reads
+        again from the newest post down to the same stored post."""
         self.refusals += 1
         log.warning("QQ Zone refused the feed page (code %s: %s)", answer.get("code"), answer.get("message"))
-        if state.backfilled or not state.cursor or self.refusals < MAX_REFUSALS:
+        if not state.cursor or self.refusals < MAX_REFUSALS:
             return
         self.refusals = 0
         with connection_scope(database):
-            self.log_backfill(f"{MAX_REFUSALS} refusals in a row")
-            state.backfilled, state.cursor = True, None
+            if state.backfilled:
+                log.info("QQ Zone keeps refusing a saved feed page; reading again from the newest post")
+                state.cursor = ""
+            else:
+                self.log_backfill(f"{MAX_REFUSALS} refusals in a row")
+                state.backfilled, state.cursor = True, None
             state.save()
 
     @staticmethod
