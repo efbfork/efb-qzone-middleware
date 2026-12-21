@@ -11,7 +11,7 @@ import time
 import urllib.request
 from functools import partial
 
-from efb_telegram_master.db import ChatAssoc, SlaveChatInfo, TopicAssoc, database
+from efb_telegram_master.db import ChatAssoc, MsgLog, SlaveChatInfo, TopicAssoc, database
 from efb_telegram_master.db_runtime import connection_scope
 from ehforwarderbot import coordinator
 from peewee import fn
@@ -274,11 +274,19 @@ class Mirror:
             topics = TopicAssoc.select().where(TopicAssoc.slave_uid == slave)
             topic = topics.where(TopicAssoc.topic_chat_id == chat) if chat else topics
             topic = topic.order_by(TopicAssoc.id.desc()).first()
+            message = None
+            if not topic and chat and chat.startswith("-100"):  # a linked group: t.me/c links need a message in it
+                message = (
+                    MsgLog.select()
+                    .where(MsgLog.slave_origin_uid == slave, MsgLog.master_msg_id.startswith(f"{chat}."))
+                    .order_by(MsgLog.time.desc(nulls="LAST"), MsgLog.master_msg_id.desc())
+                    .first()
+                )
         name = (info.slave_chat_alias or info.slave_chat_name) if info else "聊天"
         if topic and topic.topic_chat_id.startswith("-100"):
             return f"https://t.me/c/{topic.topic_chat_id[4:]}/{topic.message_thread_id}", name
-        if chat and chat.startswith("-100"):
-            return f"https://t.me/c/{chat[4:]}", name
+        if message:  # their newest message there
+            return f"https://t.me/c/{chat[4:]}/{message.master_msg_id.split('.', 1)[1]}", name
         return None
 
     def send_rich(self, thread_id: int, build) -> int:

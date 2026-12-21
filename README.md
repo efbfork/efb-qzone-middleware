@@ -13,7 +13,7 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   reposts shown as a quote with the original poster's name. Messages are sent 4 seconds apart.
 - Each poster gets a topic named after their nickname, created with their first post and renamed when the nickname
   changes. The topic's first message is pinned. It shows their avatar, nickname, QQ number and a link to the bridged
-  chat with them, or says that there is none.
+  chat with them (for a linked group without topics, to their newest message there), or says that there is none.
 - If Telegram cannot fetch a picture or video from QQ, the plugin downloads it and uploads it instead. A file that
   cannot be downloaded is left out, with a note in the message. If Telegram still refuses the message, it is sent as
   text only.

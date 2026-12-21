@@ -4,12 +4,13 @@ Feed rows are synthetic and shaped like the real ones (field paths of the friend
 """
 
 import asyncio
+import datetime
 import itertools
 import threading
 from types import SimpleNamespace
 
 import pytest
-from efb_telegram_master.db import ChatAssoc, SlaveChatInfo, TopicAssoc, database
+from efb_telegram_master.db import ChatAssoc, MsgLog, SlaveChatInfo, TopicAssoc, database
 from peewee import SqliteDatabase
 from telegram import InputFile
 from telegram.error import BadRequest, TimedOut
@@ -121,7 +122,7 @@ class FakeBot:
 def etm(tmp_path, monkeypatch):
     monkeypatch.setattr(mirror_module, "SEND_INTERVAL", 0)
     database.initialize(SqliteDatabase(str(tmp_path / "tgdata.db")))
-    database.create_tables([ChatAssoc, SlaveChatInfo, TopicAssoc])
+    database.create_tables([ChatAssoc, MsgLog, SlaveChatInfo, TopicAssoc])
     create_tables()
     TopicAssoc.create(topic_chat_id="-1009876543210", message_thread_id="77", slave_uid="milkice.qq private_10001")
     ChatAssoc.create(master_uid="blueset.telegram -1001112223334", slave_uid="milkice.qq private_10003")
@@ -133,6 +134,10 @@ def etm(tmp_path, monkeypatch):
         slave_chat_alias="C 的备注",
         slave_chat_type="Private",
     )
+    for message, day in (("-1001112223334.41", 1), ("-1005556667778.9", 2)):  # in the linked group, then elsewhere
+        sent = {"slave_message_id": "m", "text": "", "msg_type": "Text", "sent_to": "blueset.telegram"}
+        time = datetime.datetime(2026, 1, day)
+        MsgLog.create(master_msg_id=message, slave_origin_uid="milkice.qq private_10003", time=time, **sent)
     yield
     database.close()
 
@@ -178,7 +183,7 @@ def test_backfill_stores_every_row_then_sends_oldest_first(etm):
         assert f"<h3>{name}</h3>" in first[3]["html"] and avatar.startswith("https://q1.qlogo.cn/")
         intros[name] = first[3]["html"]
     assert '<a href="https://t.me/c/9876543210/77">聊天</a>' in intros["昵称A"]  # its topic
-    assert '<a href="https://t.me/c/1112223334">C 的备注</a>' in intros["昵称C"]  # its linked group
+    assert '<a href="https://t.me/c/1112223334/41">C 的备注</a>' in intros["昵称C"]  # its newest in its linked group
     assert "没有找到和 TA 的聊天" in intros["昵称B"] and "QQ：10002" in intros["昵称B"]
 
 
