@@ -7,7 +7,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   `poll_interval` seconds. Pages are read 10 seconds apart.
 - Stores every post (its raw JSON plus key, poster and time) in three tables in ETM's database, through ETM's own
   database connection. Where reading stopped is saved with each page, so a restart carries on from there.
-- After the first full read, it posts the stored posts oldest first. Each post is one Telegram rich message: text,
+- After the first full read, it posts the stored posts oldest first, and it waits while a read is under way, so that
+  posts found on a later page do not come after newer ones. Each post is one Telegram rich message: text,
   QQ faces (as the custom emoji the QQ plugin uses, or as emoji or `/name`), pictures and videos, shared links, and
   reposts shown as a quote with the original poster's name. Messages are sent 4 seconds apart.
 - Each poster gets a topic named after their nickname, created with their first post and renamed when the nickname

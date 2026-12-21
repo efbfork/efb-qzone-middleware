@@ -208,6 +208,8 @@ def test_later_passes_read_new_posts_until_stored_ones_and_follow_renames(etm):
 
     renamed = [row(f"n{n}", 10001, "新昵称", 200 + n * 50, f"新的第 {n} 条") for n in (1, 2, 3)]
     qq.pages = {"": ([renamed[2], renamed[1]], "n2"), "n2": ([renamed[0], A2], "n3")}
+    assert mirror.fetch_page()
+    assert not mirror.send_next()  # the oldest new post is on the next page: nothing is sent before it is read
     drain(mirror)
     assert qq.calls == ["", "n2"]  # stopped at the page that reached the stored posts
 

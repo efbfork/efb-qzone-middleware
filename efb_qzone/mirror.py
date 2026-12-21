@@ -192,13 +192,16 @@ class Mirror:
                 return
 
     def send_next(self) -> bool:
-        """Send the oldest post not yet sent, once the backfill is done; False when there is none."""
+        """Send the oldest post not yet sent; False when there is none.
+
+        Nothing is sent before the first full read of the feed ends, nor while a later read is under way: a read
+        stores the newest page first, and the older posts of its later pages must go out before those of the first.
+        """
+        idle = QzoneFetch.select().where(QzoneFetch.id == 1, QzoneFetch.backfilled, QzoneFetch.cursor.is_null())
         with connection_scope(database):
-            if not QzoneFetch.get_by_id(1).backfilled:
-                return False
-            post = (
+            post = (  # one query, so that the read cannot store a page between the check and the pick
                 QzonePost.select()
-                .where(QzonePost.message_id.is_null(), QzonePost.error.is_null())
+                .where(QzonePost.message_id.is_null(), QzonePost.error.is_null(), fn.EXISTS(idle))
                 .order_by(QzonePost.time, QzonePost.id.desc())  # a page lists newest first
                 .first()
             )
