@@ -312,6 +312,8 @@ class Mirror:
         try:
             return self._send(thread_id, html, [(item.id, item.kind, item.url) for item in media], edit)
         except BadRequest as error:
+            if edit and "not modified" in str(error):  # the same edit went through before, e.g. before a timeout
+                return edit
             refused = error
         if media:
             files = {item.id: data for item in media if (data := download(item.url))}
