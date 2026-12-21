@@ -30,7 +30,7 @@ SEND_INTERVAL = 4  # seconds between messages; Telegram allows about 20 a minute
 IDLE_DELAY = 30
 ERROR_DELAY = 60
 FEED_TIMEOUT = 90
-MAX_REFUSALS = 5  # refusals of one saved page in a row before it is given up
+MAX_REFUSALS = 5  # refused or failed reads of one saved page in a row before it is given up
 MAX_MEDIA = 50 * 1024 * 1024  # bytes; larger pictures or videos are left out
 TOPIC_NAME_LIMIT = 128
 EXTENSIONS = {"photo": "jpg", "video": "mp4"}
@@ -94,8 +94,14 @@ class Mirror:
                 return
 
     def feed(self, cursor: str) -> dict:
+        """The QQ client's answer for one page. A read that fails in the client comes back as a failed answer, so
+        that it counts like a refusal; a client that is not logged in does not try, and raises."""
         query = self.qq.coolq_api_query("get_qzone_feeds", attach_info=cursor)
-        answer = asyncio.run_coroutine_threadsafe(query, self.qq.loop).result(FEED_TIMEOUT)
+        try:
+            answer = asyncio.run_coroutine_threadsafe(query, self.qq.loop).result(FEED_TIMEOUT)
+        except Exception as error:  # e.g. go-cqhttp's Failed on an HTTP error from QQ Zone
+            log.debug("The QQ client failed to read a QQ Zone feed page", exc_info=True)
+            return {"code": type(error).__name__, "message": str(error)}
         if answer is None:
             raise RuntimeError("the QQ client is not logged in")
         return answer
@@ -138,19 +144,19 @@ class Mirror:
         return ended is None
 
     def refused(self, state: QzoneFetch, answer: dict) -> None:
-        """Give up a saved page refused MAX_REFUSALS times in a row: the first pass ends there, a later pass reads
-        again from the newest post down to the same stored post."""
+        """Give up a saved page refused or failed MAX_REFUSALS times in a row: the first pass ends there, a later pass
+        reads again from the newest post down to the same stored post."""
         self.refusals += 1
-        log.warning("QQ Zone refused the feed page (code %s: %s)", answer.get("code"), answer.get("message"))
+        log.warning("QQ Zone feed page could not be read (%s: %s)", answer.get("code"), answer.get("message"))
         if not state.cursor or self.refusals < MAX_REFUSALS:
             return
         self.refusals = 0
         with connection_scope(database):
             if state.backfilled:
-                log.info("QQ Zone keeps refusing a saved feed page; reading again from the newest post")
+                log.info("A saved QQ Zone feed page keeps failing; reading again from the newest post")
                 state.cursor = ""
             else:
-                self.log_backfill(f"{MAX_REFUSALS} refusals in a row")
+                self.log_backfill(f"{MAX_REFUSALS} failed reads in a row")
                 state.backfilled, state.cursor = True, None
             state.save()
 
@@ -219,7 +225,8 @@ class Mirror:
         return True
 
     def topic(self, uin: int, nickname: str | None) -> int:
-        """The poster's topic: created with a pinned first message on their first post, renamed when they rename."""
+        """The poster's topic: created with a pinned first message on their first post. When they rename, the topic
+        and that message take the new name."""
         name = topic_name(nickname, uin)
         with connection_scope(database):
             author = QzoneAuthor.get_or_none(QzoneAuthor.uin == uin)
@@ -248,13 +255,20 @@ class Mirror:
         return author.thread_id
 
     def rename(self, author: QzoneAuthor, name: str) -> None:
+        """Rename the poster's topic and edit its first message to show the new name."""
         try:
             self.pace()
             self.bot_manager.edit_forum_topic(chat_id=self.chat, message_thread_id=author.thread_id, name=name)
-        except Exception as error:  # noqa: BLE001 - the old name stays; the next post tries again
+        except BadRequest as error:  # a timeout or network error goes up: the post waits and the rename is tried again
             if "Topic_not_modified" not in str(error):
                 log.warning("QQ Zone topic %s could not be renamed: %s", author.thread_id, error)
                 return
+        if author.intro_id is not None:  # a timeout or network error goes up: the post waits and this is tried again
+            build = partial(render_intro, author.uin, name, self.chat_link(author.uin))
+            try:
+                self.send_rich(author.thread_id, build, edit=author.intro_id)
+            except BadRequest as error:  # Telegram will not edit it, e.g. it was deleted: only the topic is renamed
+                log.warning("QQ Zone topic %s: its first message could not be edited: %s", author.thread_id, error)
         with connection_scope(database):
             author.name = name
             author.save()
@@ -289,16 +303,18 @@ class Mirror:
             return f"https://t.me/c/{chat[4:]}/{message.master_msg_id.split('.', 1)[1]}", name
         return None
 
-    def send_rich(self, thread_id: int, build) -> int:
-        """Send ``build()`` as a rich message and return its id.
+    def send_rich(self, thread_id: int, build, edit: int | None = None) -> int:
+        """Send ``build()`` as a rich message, or put it in place of the message ``edit``, and return its id.
 
         Telegram fetches the media from their URLs. If it cannot, they are downloaded and uploaded, leaving out
         those that cannot be downloaded; if Telegram still refuses, the message goes without media or custom emoji.
         """
         html, media = build()
         try:
-            return self._send(thread_id, html, [(item.id, item.kind, item.url) for item in media])
+            return self._send(thread_id, html, [(item.id, item.kind, item.url) for item in media], edit)
         except BadRequest as error:
+            if edit and "not modified" in str(error):  # the same edit went through before, e.g. before a timeout
+                return edit
             refused = error
         if media:
             files = {item.id: data for item in media if (data := download(item.url))}
@@ -309,17 +325,22 @@ class Mirror:
                 if item.id in files
             ]
             try:
-                return self._send(thread_id, html, uploads)
+                return self._send(thread_id, html, uploads, edit)
             except BadRequest as error:
+                if edit and "not modified" in str(error):
+                    return edit
                 refused = error
         plain, _ = build(dropped=frozenset(item.id for item in media), plain=True)
         if not media and plain == html:
             raise refused
-        log.info("Sending a QQ Zone message without media or custom emoji after: %s", refused)
-        return self._send(thread_id, plain, [])
+        log.info(
+            "%s a QQ Zone message without media or custom emoji after: %s", "Editing" if edit else "Sending", refused
+        )
+        return self._send(thread_id, plain, [], edit)
 
-    def _send(self, thread_id: int, html: str, media: list[tuple[str, str, str | InputFile]]) -> int:
-        """One sendRichMessage call. ETM queues no such call, so the main bot sends it directly, paced here."""
+    def _send(self, thread_id: int, html: str, media: list[tuple[str, str, str | InputFile]], edit: int | None) -> int:
+        """One sendRichMessage call, or editMessageText for ``edit``. ETM queues no such call, so the main bot makes
+        it directly, paced here."""
         rich: dict = {"html": html}
         files = {}
         if media:
@@ -329,9 +350,10 @@ class Mirror:
                     files[key], source = source, f"attach://{key}"
                 rich["media"].append({"id": key, "media": {"type": kind, "media": source}})
         self.pace()
+        where = {"message_id": edit} if edit else {"message_thread_id": thread_id}
         message = self.bot_manager._bot.do_api_request(
-            "sendRichMessage",
-            api_kwargs={"chat_id": self.chat, "message_thread_id": thread_id, "rich_message": rich, **files},
+            "editMessageText" if edit else "sendRichMessage",
+            api_kwargs={"chat_id": self.chat, **where, "rich_message": rich, **files},
             read_timeout=120,
             write_timeout=120,
         )

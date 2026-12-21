@@ -28,6 +28,10 @@ class Crash(BaseException):
     """Stands for the process dying."""
 
 
+class Failed(Exception):
+    """Stands for the QQ plugin's error when go-cqhttp fails an action, as it does on an HTTP error from QQ Zone."""
+
+
 def picture(number: int) -> dict:
     url = f"https://m.qpic.cn/psc?/A/P{number}/b&ek=1"
     return {"photourl": {size: {"url": f"{url}&s={size}"} for size in ("0", "1", "11", "14")}, "type": 1}
@@ -55,16 +59,20 @@ B3 = row("b3", 10002, "昵称B", 300, "B 的说说")
 class FakeQQ:
     """The QQ client: ``coolq_api_query`` runs on the client's own event loop, as in the QQ plugin."""
 
-    def __init__(self, pages: dict[str, tuple[list[dict], str]]):
-        self.pages, self.calls = pages, []
+    def __init__(self, pages: dict[str, tuple[list[dict], str] | Exception]):
+        self.pages, self.calls, self.online = pages, [], True
         self.loop = asyncio.new_event_loop()
         threading.Thread(target=self.loop.run_forever, daemon=True).start()
 
     async def coolq_api_query(self, action: str, attach_info: str) -> dict:
         assert action == "get_qzone_feeds"
+        if not self.online:  # the QQ plugin answers None without asking the client
+            return None
         self.calls.append(attach_info)
         if attach_info not in self.pages:  # QQ Zone refuses a page it no longer knows
             return {"ret": 0, "code": -10001, "message": "refused", "data": {}}
+        if isinstance(self.pages[attach_info], Exception):
+            raise self.pages[attach_info]
         rows, cursor = self.pages[attach_info]
         return {
             "ret": 0,
@@ -78,7 +86,7 @@ class FakeQQ:
 
 
 class FakeBot:
-    """ETM's bot manager (topics and pins) and its main bot (rich messages)."""
+    """ETM's bot manager (topics and pins) and its main bot (rich messages, sent or edited)."""
 
     def __init__(self):
         self._bot = self
@@ -106,10 +114,13 @@ class FakeBot:
         self.log.append(("pin", message_id))
 
     def do_api_request(self, endpoint, api_kwargs, read_timeout, write_timeout):
-        assert endpoint == "sendRichMessage" and api_kwargs["chat_id"] == CHAT
+        assert endpoint in ("sendRichMessage", "editMessageText") and api_kwargs["chat_id"] == CHAT
         rich = api_kwargs["rich_message"]
         if self.refuse_urls and any(item["media"]["media"].startswith("https://") for item in rich.get("media", [])):
             raise BadRequest("Rich_message_photo_no_media_found")
+        if endpoint == "editMessageText":
+            self.log.append(("edit", api_kwargs["message_id"], rich))
+            return {"message_id": api_kwargs["message_id"]}
         if self.crash_at == len(self.sends):
             raise Crash
         files = {key: value for key, value in api_kwargs.items() if isinstance(value, InputFile)}
@@ -229,9 +240,14 @@ def test_later_passes_read_new_posts_until_stored_ones_and_follow_renames(etm):
     (thread,) = [entry[1] for entry in bot.log if entry[0] == "topic"]
     assert [entry for entry in bot.log if entry[0] == "rename"] == [("rename", thread, "新昵称")]
     assert QzoneAuthor.get_by_id(10001).name == "新昵称"
+    kinds = [entry[0] for entry in bot.log]
+    assert kinds == ["topic", "send", "pin", "send", "send", "rename", "edit", "send", "send", "send"]
+    intro, edit = bot.sends[0], bot.log[kinds.index("edit")]
+    assert edit[1] == intro[2] and "<h3>昵称A</h3>" in intro[3]["html"] and "<h3>新昵称</h3>" in edit[2]["html"]
 
 
-def test_a_saved_page_qzone_keeps_refusing_is_read_again_from_the_newest_post(etm):
+@pytest.mark.parametrize("failure", [None, Failed("Return Code:100")], ids=["refused", "failed"])
+def test_a_saved_page_that_keeps_failing_is_read_again_from_the_newest_post(etm, failure):
     qq = FakeQQ({"": ([A2], "c2"), "c2": ([A0], "")})
     drain(Mirror(CHAT, 600, FakeBot(), qq))
     new1, new2 = (row(f"n{n}", 10002, "昵称B", 300 + n, f"新的第 {n} 条") for n in (1, 2))
@@ -239,14 +255,22 @@ def test_a_saved_page_qzone_keeps_refusing_is_read_again_from_the_newest_post(et
     assert Mirror(CHAT, 600, FakeBot(), qq).fetch_page()  # the process stops after this page
 
     qq.pages = {"": ([new2], "fresh"), "fresh": ([new1, A2], "")}  # the saved "old" is no longer known
+    if failure:
+        qq.pages["old"] = failure  # or the QQ client fails to read it
     qq.calls.clear()
-    mirror = Mirror(CHAT, 600, FakeBot(), qq)
+    bot = FakeBot()
+    mirror = Mirror(CHAT, 600, bot, qq)
+    qq.online = False
+    with pytest.raises(RuntimeError):  # a QQ client that is not logged in does not count
+        mirror.fetch_page()
+    qq.online = True
     for _ in range(mirror_module.MAX_REFUSALS):
         assert not mirror.fetch_page()
     drain(mirror)
 
     assert qq.calls == ["old"] * mirror_module.MAX_REFUSALS + ["", "fresh"]  # down to A2 again, not just to new2
     assert QzonePost.select().where(QzonePost.uin == 10002).count() == 2
+    assert [n for *_, rich, _ in bot.sends for n in (1, 2) if f"新的第 {n} 条" in rich["html"]] == [1, 2]
 
 
 def test_a_pin_that_times_out_is_tried_again_before_the_post(etm):
