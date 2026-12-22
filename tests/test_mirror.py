@@ -7,19 +7,28 @@ import asyncio
 import datetime
 import io
 import itertools
+import queue
 import threading
 import urllib.request
+from concurrent.futures import CancelledError
 from http.client import HTTPResponse
+from time import monotonic
 from types import SimpleNamespace
+from unittest.mock import Mock
 from urllib.error import HTTPError
 
 import pytest
 from efb_telegram_master.db import ChatAssoc, MsgLog, SlaveChatInfo, TopicAssoc, database
+from efb_telegram_master.transfer_timeout import transfer_timeout
+from ehforwarderbot import __main__ as efb
+from ehforwarderbot import coordinator, utils
+from ehforwarderbot.channel import MasterChannel
 from peewee import SqliteDatabase
 from PIL import Image
 from telegram import InputFile
 from telegram.error import BadRequest, TimedOut
 
+from efb_qzone import QzoneMirrorMiddleware
 from efb_qzone import mirror as mirror_module
 from efb_qzone.mirror import Mirror
 from efb_qzone.models import QzoneAuthor, QzonePost, create_tables
@@ -40,6 +49,11 @@ class Failed(Exception):
 def picture(number: int) -> dict:
     url = f"https://m.qpic.cn/psc?/A/P{number}/b&ek=1"
     return {"photourl": {size: {"url": f"{url}&s={size}"} for size in ("0", "1", "11", "14")}, "type": 1}
+
+
+def clip(number: int) -> dict:
+    """A picture that holds a video."""
+    return picture(number) | {"videodata": {"videourl": f"https://photovideo.photo.qq.com/{number}.f20.mp4"}}
 
 
 def row(cell: str, uin: int, nick: str, time: int, text: str | None = None, pictures: int = 0, **extra) -> dict:
@@ -95,6 +109,7 @@ class FakeBot:
 
     def __init__(self):
         self._bot = self
+        self._local_mode = False  # whether it sends through a local Bot API server
         self.ids = itertools.count(1000)
         self.log: list[tuple] = []
         self.crash_at: int | None = None
@@ -104,6 +119,9 @@ class FakeBot:
     @property
     def sends(self) -> list[tuple]:
         return [entry for entry in self.log if entry[0] == "send"]
+
+    def file_transfer_timeout(self, base, size):
+        return transfer_timeout(base, size, 10)
 
     def create_forum_topic(self, chat_id, name):
         thread = next(self.ids)
@@ -124,6 +142,10 @@ class FakeBot:
         if self.refuse_urls and any(item["media"]["media"].startswith("https://") for item in rich.get("media", [])):
             raise BadRequest("Rich_message_photo_no_media_found")
         files = {key: value for key, value in api_kwargs.items() if isinstance(value, InputFile)}
+        for file in files.values():
+            if not isinstance(file.input_file_content, bytes):  # an open file, read by the upload
+                file.input_file_content = file.input_file_content.read()
+        self.timeouts = (read_timeout, write_timeout)
         if endpoint == "editMessageText":
             self.log.append(("edit", api_kwargs["message_id"], rich, files))
             return {"message_id": api_kwargs["message_id"]}
@@ -424,18 +446,24 @@ def test_a_post_with_more_pictures_than_the_feed_links_to_it_in_qq_zone():
     assert render(post, {})[0].endswith(f"<p><i>共 12 张照片，动态里只有前 9 张</i> {link}</p>")
 
 
-def test_posts_of_the_feeds_history_start_with_their_time_and_new_posts_do_not(etm):
+def test_posts_sent_more_than_an_hour_late_start_with_their_time(etm):
+    now = int(datetime.datetime.now().timestamp())
+    late, on_time = row("l1", 10001, "昵称A", now - 3700, "晚了"), row("t1", 10002, "昵称B", now - 3500, "准时")
     qq = FakeQQ({"": ([A2, A0], "")})
     bot = FakeBot()
     mirror = Mirror(CHAT, 600, bot, qq)
     assert not mirror.fetch_page()  # the first read
-    qq.pages = {"": ([B3, A2], "")}  # a later read finds B3
+    qq.pages = {"": ([on_time, late, A2], "")}  # a later read
     drain(mirror)
 
-    a0, a2, b3 = [rich["html"] for _, _, _, rich, _ in bot.sends if "<h3>" not in rich["html"]]
-    assert a0 == "<p><code>1970-01-01 08:00:50</code></p><p>A 的第一条</p>"  # Beijing time
-    assert a2.startswith("<p><code>1970-01-01 08:03:20</code></p><p>A 的第二条</p>")
-    assert b3 == "<p>B 的说说</p>"
+    texts = [rich["html"] for _, _, _, rich, _ in bot.sends if "<h3>" not in rich["html"]]
+    beijing = datetime.timezone(datetime.timedelta(hours=8))
+    assert texts == [
+        "<p><code>1970-01-01 08:00:50</code></p><p>A 的第一条</p>",
+        "<p><code>1970-01-01 08:03:20</code></p><p>A 的第二条</p>",
+        f"<p><code>{datetime.datetime.fromtimestamp(now - 3700, beijing):%Y-%m-%d %H:%M:%S}</code></p><p>晚了</p>",
+        "<p>准时</p>",
+    ]
     assert not [entry for entry in bot.log if entry[0] == "edit"]
 
 
@@ -471,7 +499,7 @@ def test_messages_of_history_posts_sent_by_an_older_version_are_edited_once_afte
     kinds = [entry[0] for entry in bot.log]
     assert kinds == ["topic", "send", "pin", "send", "edit"]  # the new post first
     assert bot.log[-1][1] == 1 and bot.log[-1][2] == {"html": "<p><code>2023-11-15 06:13:20</code></p><p>旧的</p>"}
-    assert [post.dated for post in QzonePost.select().order_by(QzonePost.time)] == [True, False, None, False]
+    assert [post.dated for post in QzonePost.select().order_by(QzonePost.time)] == [True, False, None, True]
     assert not Mirror(CHAT, 600, bot, qq).date_next()  # a restart edits nothing again
 
 
@@ -532,3 +560,109 @@ def test_saved_videos_are_sent_and_put_into_messages_sent_without_them(etm, monk
     assert rich["html"] == (
         '<p><code>1970-01-01 08:00:01</code></p><p>一个视频</p><video src="tg://video?id=v0"></video>'
     )
+
+
+def test_videos_among_the_pictures_are_sent_as_videos_or_else_as_their_still_pictures(etm, monkeypatch, tmp_path):
+    def quoted(number):
+        return {
+            "cell_userinfo": {"user": {"uin": 10002, "nickname": "原作者"}},
+            "cell_pic": {"picdata": [clip(number)]},
+        }
+
+    rows = [
+        row("s1", 10001, "昵称A", 1, "已保存", pic={"picdata": [clip(1), picture(2), clip(3)]}),
+        row("s2", 10001, "昵称A", 2, "太大", pic={"picdata": [clip(4), clip(5)]}),
+        row("s3", 10001, "昵称A", 3, original=quoted(6)),
+        row("s4", 10001, "昵称A", 4, original=quoted(7)),
+    ]
+    answer_downloads(monkeypatch, {"https://photovideo.photo.qq.com/6.f20.mp4": ("video/mp4", b"linked", 6)})
+    monkeypatch.setattr(Mirror, "max_upload", 10, raising=False)
+    bot = FakeBot()
+    mirror = Mirror(CHAT, 600, bot, FakeQQ({"": (rows[::-1], "")}), saved=tmp_path)
+    assert not mirror.fetch_page()
+    ids = {post.time: post.id for post in QzonePost.select()}
+    for name, data in (
+        (f"{ids[1]}-1", b"one"),
+        (f"{ids[1]}-2", b"three"),
+        (f"{ids[2]}-1", b"large"),
+        (f"{ids[2]}-2", b"larger"),
+    ):
+        (tmp_path / f"{name}.mp4").write_bytes(data)
+    drain(mirror)
+
+    def still(number):
+        return picture(number)["photourl"]["1"]["url"]
+
+    posts = [(rich, files) for _, _, _, rich, files in bot.sends[1:]]  # after the topic's first message
+    assert [[(item["media"]["type"], item["media"]["media"]) for item in rich["media"]] for rich, _ in posts] == [
+        [("video", "attach://p0"), ("photo", still(2)), ("video", "attach://p2")],
+        [("photo", still(4)), ("photo", still(5))],  # the saved videos are too large together
+        [("video", "attach://o0")],  # not saved, but its link works
+        [("photo", still(7))],
+    ]
+    uploads = [{key: file.input_file_content for key, file in files.items()} for _, files in posts]
+    assert uploads == [{"p0": b"one", "p2": b"three"}, {}, {"o0": b"linked"}, {}]
+    assert [rich["html"].split("</p>", 1)[1] for rich, _ in posts[2:]] == [  # after the time
+        '<blockquote>[视频]<cite>原作者</cite></blockquote><video src="tg://video?id=o0"></video>',
+        '<blockquote>[图片]<cite>原作者</cite></blockquote><img src="tg://photo?id=o0"/>',
+    ]
+
+
+@pytest.mark.parametrize("under_way, answered", [(1, True), (2, True), (2, False)], ids=["intro", "post", "no answer"])
+def test_efb_stops_after_the_message_under_way_is_saved(etm, monkeypatch, tmp_path, under_way, answered):
+    bot, qq = FakeBot(), FakeQQ({"": ([A2, A0], "")})
+    sending, answers = threading.Event(), queue.Queue()
+    send = bot.do_api_request
+
+    def slow_send(*args, **kwargs):
+        message = send(*args, **kwargs)
+        if len(bot.sends) == under_way:  # Telegram has the message; its answer is not here yet
+            sending.set()
+            if answers.get(timeout=5) == "cut off":
+                raise CancelledError
+        return message
+
+    bot.do_api_request = slow_send
+    master = Mock(spec=MasterChannel, bot_manager=bot, stop_polling=lambda: answers.put("cut off"))  # as ETM's does
+    monkeypatch.setattr(coordinator, "master", master, raising=False)
+    monkeypatch.setattr(coordinator, "slaves", {"milkice.qq": SimpleNamespace(QQClient=qq)})
+    monkeypatch.setattr(efb, "exit_event", threading.Event())
+    monkeypatch.setattr(efb, "signal_call_counter", 0)
+    monkeypatch.setattr(mirror_module, "START_DELAY", 0)
+    monkeypatch.setattr(mirror_module, "IDLE_DELAY", 0.01)
+    monkeypatch.setattr(mirror_module, "STOP_WAIT", 3 if answered else 0.1, raising=False)
+    monkeypatch.setenv("EFB_DATA_PATH", str(tmp_path))
+    utils.get_config_path("qzone.mirror").write_text(f"chat: {CHAT}")
+    QzoneMirrorMiddleware()
+    assert sending.wait(5)
+    if answered:
+        threading.Timer(0.2, answers.put, ["answer"]).start()
+    start = monotonic()
+    efb.stop_gracefully()  # on SIGTERM
+    assert monotonic() - start < 2
+    assert len(bot.sends) == under_way  # no other message was started
+
+    drain(Mirror(CHAT, 600, bot, qq))  # after the restart
+    assert sent_texts(bot) == ["A 的第一条"] * (1 if answered else 2) + ["A 的第二条"]
+    assert len(bot.sends) == (3 if answered else 4)
+
+
+@pytest.mark.parametrize("local", [True, False], ids=["local", "Telegram's own"])
+def test_a_saved_video_of_more_than_50_mb_is_sent_through_a_local_bot_api_server(etm, monkeypatch, tmp_path, local):
+    answer_downloads(monkeypatch, {})  # the link has expired
+    video = {"videourl": "https://photovideo.photo.qq.com/v.f20.mp4"}
+    bot = FakeBot()
+    bot.refuse_urls, bot._local_mode = True, local
+    mirror = Mirror(
+        CHAT, 600, bot, FakeQQ({"": ([row("v1", 10001, "昵称A", 1, "大视频", video=video)], "")}), saved=tmp_path
+    )
+    assert not mirror.fetch_page()
+    size = 51 * 1024 * 1024
+    with (tmp_path / f"{QzonePost.get().id}.mp4").open("wb") as file:
+        file.truncate(size)
+    drain(mirror)
+
+    _, _, _, rich, files = bot.sends[-1]
+    assert [len(file.input_file_content) for file in files.values()] == ([size] if local else [])
+    assert ("无法加载" in rich["html"]) == (not local)
+    assert bot.timeouts == (bot.file_transfer_timeout(120, size if local else 0),) * 2

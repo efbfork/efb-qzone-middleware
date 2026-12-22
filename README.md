@@ -13,8 +13,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   reposts shown as a quote with the original poster's name, followed by the original's pictures or video. A post with
   more pictures than the 9 the feed carries says so and links to the post in QQ Zone, or to the album if it is an
   album upload. Messages are sent 4 seconds apart.
-- The posts of the first full read start with their time in Beijing time (`YYYY-MM-DD HH:MM:SS`, monospace); posts
-  found by later reads do not. Messages of such posts sent by a version without this line are edited to add it, one
+- A post sent more than an hour after it was posted starts with its time in Beijing time (`YYYY-MM-DD HH:MM:SS`,
+  monospace). Messages of the first full read's posts sent by a version without this line are edited to add it, one
   every 4 seconds while no post can be sent, because none is left or because a read is under way. For an edit the
   plugin downloads the pictures and videos, checks them and uploads them, so that Telegram never fetches something
   else in their place. The message is left as it is when QQ does not give one of them, answers with another type of
@@ -29,8 +29,16 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   text only.
 - QQ's links to videos expire 6 hours after the feed is read. A video saved in the folder `media` next to
   `config.yaml` is uploaded instead of using its link, for new messages and for edits. The file is named after the
-  post's `id` in `qzone_post`: `<id>.mp4`, or `<id>-1.mp4` and `<id>-2.mp4` when both the post and the original it
-  reposts have a video, the post's own first. The plugin does not save videos there itself.
+  post's `id` in `qzone_post`: `<id>.mp4`, or `<id>-1.mp4`, `<id>-2.mp4` and so on when there are several: first the
+  post's own video, then those among its pictures in the feed's order, then the same for the original it reposts. One
+  message can upload 2000 MB if ETM sends through a local Bot API server (its flag `local_tdlib_api`), else 50 MB. The
+  plugin does not save videos there itself, and what it downloads for a message it keeps in memory, up to 50 MB a file.
+- A picture that holds a video is sent as that video, from the saved file or else downloaded from its link. If neither
+  works, its still picture is sent.
+- When EFB stops, the plugin starts no more calls to Telegram and waits for the one under way, so that its result is
+  saved before ETM shuts down and the message is not sent again after the restart. That is a matter of seconds, or at
+  most 5 minutes if Telegram does not answer; the stop time limit of EFB's service (`TimeoutStopSec` in systemd)
+  should allow for it.
 - Every message the plugin bridges passes through unchanged.
 
 ## Requirements

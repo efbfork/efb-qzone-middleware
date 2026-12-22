@@ -24,6 +24,7 @@ class Media:
     kind: str  # "photo" or "video"
     url: str
     size: tuple[int, int] = (0, 0)  # a picture's width and height in the feed; 0 when the feed does not know them
+    still: bool = False  # a video from among the pictures: the feed also has a still picture of it
 
     def tag(self) -> str:
         if self.kind == "photo":
@@ -60,7 +61,8 @@ def face_html(code: str, faces: dict, plain: bool) -> str:
     return f'<tg-emoji emoji-id="{escape(custom["custom_emoji_id"])}">{custom["emoji"]}</tg-emoji>'
 
 
-def photos(picdata, prefix: str) -> list[Media]:
+def photos(picdata, prefix: str, stills: frozenset[str]) -> list[Media]:
+    """The pictures. One that holds a video gives the video, or its still picture if its id is in ``stills``."""
     if isinstance(picdata, dict):  # a share card has one picture
         picdata = [picdata]
     items = []
@@ -69,7 +71,11 @@ def photos(picdata, prefix: str) -> list[Media]:
         full = sizes.get("1") or sizes.get("0") or {}  # "1" is full size on m.qpic.cn
         if url := full.get("url"):
             size = (full.get("width") or 0, full.get("height") or 0)
-            items.append(Media(f"{prefix}{len(items)}", "photo", url, size))
+            item = Media(f"{prefix}{len(items)}", "photo", url, size)
+            video = (photo.get("videodata") or {}).get("videourl")
+            if video and item.id not in stills:
+                item = Media(item.id, "video", video, still=True)
+            items.append(item)
     return items
 
 
@@ -92,9 +98,16 @@ def more_html(pic: dict | None, key: str | None) -> str:
     return f"<p><i>共 {total} 张照片，动态里只有前 {shown} 张</i>{more}</p>"
 
 
-def render(post: dict, faces: dict, dated: bool = False, dropped: frozenset[str] = frozenset(), plain: bool = False):
+def render(
+    post: dict,
+    faces: dict,
+    dated: bool = False,
+    dropped: frozenset[str] = frozenset(),
+    plain: bool = False,
+    stills: frozenset[str] = frozenset(),
+):
     """The HTML and its media for one feed row; ``dated`` starts it with the post's time, ``dropped`` media show as a
-    note, ``plain`` drops custom emoji."""
+    note, ``plain`` drops custom emoji, videos in ``stills`` show as their still picture."""
     blocks: list[str] = []
     media: list[Media] = []
 
@@ -113,11 +126,11 @@ def render(post: dict, faces: dict, dated: bool = False, dropped: frozenset[str]
             blocks.append(f'<h3><a href="{escape(url)}">{title}</a></h3>' if url else f"<h3>{title}</h3>")
         if card.get("summary"):
             blocks.append(f"<p>{escape(card['summary'])}</p>")
-        add_media(photos(card.get("picdata"), "c"))
+        add_media(photos(card.get("picdata"), "c", stills))
     video = post.get("video") or {}
     add_media(
-        photos((post.get("pic") or {}).get("picdata"), "p")
-        + ([Media("v0", "video", video["videourl"])] if video.get("videourl") else [])
+        ([Media("v0", "video", video["videourl"])] if video.get("videourl") else [])
+        + photos((post.get("pic") or {}).get("picdata"), "p", stills)
     )
     blocks.append(more_html(post.get("pic"), comm.get("curlikekey")))
 
@@ -129,14 +142,16 @@ def render(post: dict, faces: dict, dated: bool = False, dropped: frozenset[str]
             author = f"QQ {match[1]}"  # the original is not shown in the feed; only its author's number is
         cite = f"<cite>{escape(author)}</cite>" if author else ""
         tag = "blockquote expandable" if len(quote) > LONG_QUOTE else "blockquote"
-        pictures = photos((original.get("cell_pic") or {}).get("picdata"), "o")
         video = (original.get("cell_video") or {}).get("videourl")
+        shown = [Media("ov0", "video", video)] if video else []
+        shown += photos((original.get("cell_pic") or {}).get("picdata"), "o", stills)
         if quote.strip():
             body = text_html(quote, faces, plain)
         else:  # Telegram refuses a quote without text
-            body = "[图片]" if pictures else "[视频]" if video else "[原动态没有可以显示的内容]"
+            kinds = {item.kind for item in shown}
+            body = "[图片]" if "photo" in kinds else "[视频]" if kinds else "[原动态没有可以显示的内容]"
         blocks.append(f"<{tag}>{body}{cite}</blockquote>")
-        add_media(pictures + ([Media("ov0", "video", video)] if video else []))
+        add_media(shown)
         blocks.append(more_html(original.get("cell_pic"), comm.get("orglikekey")))
 
     html = "".join(blocks) or "<p><i>[这条动态没有可以显示的内容]</i></p>"
