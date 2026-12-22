@@ -466,6 +466,12 @@ def test_a_post_that_keeps_timing_out_goes_without_its_files_or_is_left_out(etm,
     assert warnings(caplog, "without media") == [f"QQ Zone post {ids[2]} {tail}", f"QQ Zone post {ids[3]} {tail}"]
     assert [post.error for post in QzonePost.select().order_by(QzonePost.time)] == [None, None, None, "Timed out", None]
 
+    bot.do_api_request = send
+    QzonePost.update(message_id=None, error=None).where(QzonePost.time <= 2).execute()  # to be sent again
+    run_send_loop(mirror)
+    assert [list(files) for *_, files in bot.sends[-2:]] == [["v0"], ["p0", "p1"]]
+    assert [item["media"]["type"] for item in bot.sends[-1][3]["media"]] == ["photo", "video"]
+
 
 def test_posts_wait_unchanged_until_an_outage_is_over(etm, tmp_path):
     video = {"videourl": "https://photovideo.photo.qq.com/1.f20.mp4"}

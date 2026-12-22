@@ -292,6 +292,7 @@ class Mirror:
             post.error = str(error)
         with connection_scope(database):
             post.save(only=[QzonePost.message_id, QzonePost.error, QzonePost.dated])
+        del self.tries[post.id]  # so that the post has all its tries again if its row is reset
         return True
 
     def send_post(self, post: QzonePost, thread_id: int, build) -> int:
