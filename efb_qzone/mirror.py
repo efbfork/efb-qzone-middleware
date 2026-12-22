@@ -11,6 +11,7 @@ import time
 import urllib.request
 from functools import partial
 from io import BytesIO
+from pathlib import Path
 
 from efb_telegram_master.db import ChatAssoc, MsgLog, SlaveChatInfo, TopicAssoc, database
 from efb_telegram_master.db_runtime import connection_scope
@@ -89,8 +90,9 @@ def topic_name(nickname: str | None, uin: int) -> str:
 
 
 class Mirror:
-    def __init__(self, chat: int, poll_interval: int, bot_manager=None, qq=None):
+    def __init__(self, chat: int, poll_interval: int, bot_manager=None, qq=None, saved: Path | None = None):
         self.chat, self.poll_interval = chat, poll_interval
+        self.saved = saved  # the folder of saved videos
         self._bot_manager, self._qq = bot_manager, qq
         self.stopped = threading.Event()
         self.last_send = 0.0
@@ -255,7 +257,8 @@ class Mirror:
         row = json.loads(post.raw)
         thread = self.topic(post.uin, row["userinfo"]["user"].get("nickname"))
         try:
-            post.message_id = self.send_rich(thread, partial(render, row, self.qq.qq_face_map(), post.dated))
+            build = partial(render, row, self.qq.qq_face_map(), post.dated)
+            post.message_id = self.send_rich(thread, build, post_id=post.id)
         except BadRequest as error:  # Telegram refuses this post for good: note why and go on
             log.warning("QQ Zone post %s was refused: %s", post.key, error)
             post.error = str(error)
@@ -282,7 +285,7 @@ class Mirror:
             return False
         build = partial(render, json.loads(post.raw), self.qq.qq_face_map(), True)
         try:  # a timeout or network error goes up: the edit is tried again
-            self.send_rich(None, build, edit=post.message_id, whole=True)
+            self.send_rich(None, build, edit=post.message_id, post_id=post.id, whole=True)
             post.dated = True
         except (BadRequest, Unconfirmed) as error:
             log.warning("QQ Zone post %s: its message was not edited to show its time: %s", post.key, error)
@@ -370,16 +373,31 @@ class Mirror:
             return f"https://t.me/c/{chat[4:]}/{message.master_msg_id.split('.', 1)[1]}", name
         return None
 
-    def send_rich(self, thread_id: int | None, build, edit: int | None = None, whole: bool = False) -> int:
+    def saved_videos(self, post_id: int | None, media: list[Media]) -> dict[str, bytes]:
+        """The post's videos found in the folder of saved videos, by media id. The file of a post's only video is
+        ``<post id>.mp4``; those of several are ``<post id>-<n>.mp4``, in the order of ``media``, from 1."""
+        videos = [item for item in media if item.kind == "video"]
+        files = {}
+        for number, item in enumerate(videos if self.saved else [], 1):
+            path = self.saved / (f"{post_id}.mp4" if len(videos) == 1 else f"{post_id}-{number}.mp4")
+            if path.exists() and 0 < path.stat().st_size <= MAX_MEDIA:
+                files[item.id] = path.read_bytes()
+        return files
+
+    def send_rich(
+        self, thread_id: int | None, build, edit: int | None = None, post_id: int | None = None, whole: bool = False
+    ) -> int:
         """Send ``build()`` as a rich message, or put it in place of the message ``edit``, and return its id.
 
-        Telegram fetches the media from their URLs. If it cannot, they are downloaded and uploaded, leaving out
-        those that cannot be downloaded; if Telegram still refuses, the message goes without media or custom emoji.
-        With ``whole``, nothing is left out, and Telegram gets no URLs but the files confirmed here: ``Unconfirmed``
-        or Telegram's refusal is raised instead.
+        Saved videos of the post ``post_id`` are uploaded. Telegram fetches the other media from their URLs. If it
+        cannot, they are downloaded and uploaded, leaving out those that cannot be downloaded; if Telegram still
+        refuses, the message goes without media or custom emoji. With ``whole``, nothing is left out, and Telegram
+        gets no URLs but the files confirmed here: ``Unconfirmed`` or Telegram's refusal is raised instead.
         """
         html, media = build()
-        files = {item.id: confirmed(item) for item in media} if whole else {}
+        files = self.saved_videos(post_id, media)
+        if whole:
+            files |= {item.id: confirmed(item) for item in media if item.id not in files}
         try:
             return self._send(thread_id, html, media, files, edit)
         except BadRequest as error:

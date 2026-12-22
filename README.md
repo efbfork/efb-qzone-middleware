@@ -27,6 +27,10 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
 - If Telegram cannot fetch a picture or video from QQ, the plugin downloads it and uploads it instead. A file that
   cannot be downloaded is left out, with a note in the message. If Telegram still refuses the message, it is sent as
   text only.
+- QQ's links to videos expire 6 hours after the feed is read. A video saved in the folder `media` next to
+  `config.yaml` is uploaded instead of using its link, for new messages and for edits. The file is named after the
+  post's `id` in `qzone_post`: `<id>.mp4`, or `<id>-1.mp4` and `<id>-2.mp4` when both the post and the original it
+  reposts have a video, the post's own first. The plugin does not save videos there itself.
 - Every message the plugin bridges passes through unchanged.
 
 ## Requirements

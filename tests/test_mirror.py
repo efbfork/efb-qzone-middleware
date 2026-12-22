@@ -504,3 +504,31 @@ def test_an_edit_puts_only_the_same_pictures_into_a_sent_message(etm, monkeypatc
     assert [files["p0"].input_file_content for *_, files in bot.log] == [same, other]  # Telegram gets what was checked
     recorded = [(post.dated, post.error) for post in QzonePost.select().order_by(QzonePost.time)]
     assert recorded == [(error is None, error) for _, _, error in cases.values()]
+
+
+def test_saved_videos_are_sent_and_put_into_messages_sent_without_them(etm, monkeypatch, tmp_path):
+    video = {"videourl": "https://photovideo.photo.qq.com/v.f20.mp4"}
+    original = {"cell_userinfo": {"user": {"uin": 10002, "nickname": "原作者"}}, "cell_video": video}
+    noted = row("v1", 10001, "昵称A", 1, "一个视频", video=video)
+    waiting = row("v2", 10001, "昵称A", 2, "两个视频", video=video, original=original)
+    answer_downloads(monkeypatch, {})  # the links have expired
+    bot = FakeBot()
+    bot.refuse_urls = True
+    mirror = Mirror(CHAT, 600, bot, FakeQQ({"": ([waiting, noted], "")}))
+    mirror.saved = tmp_path
+    assert not mirror.fetch_page()
+    ids = {post.time: post.id for post in QzonePost.select()}
+    QzonePost.update(message_id=7).where(QzonePost.id == ids[1]).execute()  # sent before, with a note for its video
+    for name, data in ((f"{ids[1]}", b"only"), (f"{ids[2]}-1", b"own"), (f"{ids[2]}-2", b"original")):
+        (tmp_path / f"{name}.mp4").write_bytes(data)
+    drain(mirror)
+    assert mirror.date_next() and not mirror.date_next()
+
+    _, _, _, rich, files = bot.sends[-1]
+    assert "无法加载" not in rich["html"]
+    assert {key: file.input_file_content for key, file in files.items()} == {"v0": b"own", "ov0": b"original"}
+    _, message_id, rich, files = bot.log[-1]
+    assert message_id == 7 and files["v0"].input_file_content == b"only"
+    assert rich["html"] == (
+        '<p><code>1970-01-01 08:00:01</code></p><p>一个视频</p><video src="tg://video?id=v0"></video>'
+    )
