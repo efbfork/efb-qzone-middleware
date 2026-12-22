@@ -12,7 +12,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   QQ faces (as the custom emoji the QQ plugin uses, or as emoji or `/name`), pictures and videos, shared links, and
   reposts shown as a quote with the original poster's name, followed by the original's pictures or video. A post with
   more pictures than the 9 the feed carries says so and links to the post in QQ Zone, or to the album if it is an
-  album upload. Messages are sent 4 seconds apart.
+  album upload. For some originals QQ gives only a notice that they cannot be viewed; the quote then says that QQ did
+  not provide the content and links to the original. Messages are sent 4 seconds apart.
 - A post sent more than an hour after it was posted starts with its time in Beijing time (`YYYY-MM-DD HH:MM:SS`,
   monospace). Messages of the first full read's posts sent by a version without this line are edited to add it, one
   every 4 seconds while no post can be sent, because none is left or because a read is under way. For an edit the
@@ -26,16 +27,25 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   newest message there), or says that there is none. When the nickname changes, the topic is renamed and its first
   message edited to match.
 - If Telegram cannot fetch a picture or video from QQ, the plugin downloads it and uploads it instead. A file that
-  cannot be downloaded is left out, with a note in the message. If Telegram still refuses the message, it is sent as
-  text only.
-- QQ's links to videos expire 6 hours after the feed is read. A video saved in the folder `media` next to
-  `config.yaml` is uploaded instead of using its link, for new messages and for edits. The file is named after the
-  post's `id` in `qzone_post`: `<id>.mp4`, or `<id>-1.mp4`, `<id>-2.mp4` and so on when there are several: first the
-  post's own video, then those among its pictures in the feed's order, then the same for the original it reposts. One
-  message can upload 2000 MB if ETM sends through a local Bot API server (its flag `local_tdlib_api`), else 50 MB. The
-  plugin does not save videos there itself, and what it downloads for a message it keeps in memory, up to 50 MB a file.
+  cannot be downloaded is left out, with a note in the message and a warning in the log. If Telegram still refuses the
+  message, it is sent as text only.
+- QQ's links to videos expire 6 hours after the feed is read. Pictures and videos can be saved in a folder on a WebDAV
+  server (`saved_url`, see [Configure](#configure)). A saved file is uploaded instead of using its link, for new messages
+  and for edits. If the server has the folder but not the file (404), the link is used. If the folder is missing too, for
+  example because the server's disk is not mounted, the post waits and is tried again a minute later, for as long as
+  that lasts. The same goes for a server that does not answer, or answers with another error.
+- A saved file is `<first two characters of the name>/<name>` in that folder. Its name is
+  `<SHA-256 of the post's key, in hexadecimal>-<place>`, with the ending `.jpg` for a picture of any type and `.mp4` for
+  a video. The place is `v0` for the post's own video, `p0`, `p1` and so on for its pictures in the feed's order, `c0`
+  for the picture of a shared link, and `ov0`, `o0`, `o1` and so on for the same in the original it reposts. The plugin
+  does not save files there itself.
+- If Telegram refuses the saved files, their links are tried once before the message is sent as text only: a GIF of more
+  than 10 MB, for example, is accepted only by its link. One message can upload 2000 MB if ETM sends through a local Bot
+  API server (its flag `local_tdlib_api`), else 50 MB.
+- For each message the plugin copies the saved files to unnamed temporary files, which are gone when it is sent, and also
+  when EFB stops or is killed. What it downloads from QQ it keeps in memory, up to 50 MB a file.
 - A picture that holds a video is sent as that video, from the saved file or else downloaded from its link. If neither
-  works, its still picture is sent.
+  works, its still picture is sent, which can be saved under the same place.
 - A post that Telegram refuses, or whose topic or topic's first message it refuses, is left out with the reason in
   `error`, and the next post is sent. When a post fails in another way, for example because a large upload takes too
   long, it is tried again a minute later. The plugin first makes a small call to Telegram (the group shows the bot as
@@ -44,8 +54,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   it is left out.
 - When EFB stops, the plugin starts no more calls to Telegram and waits for the one under way, so that its result is
   saved before ETM shuts down and the message is not sent again after the restart. That is a matter of seconds, or at
-  most 5 minutes if Telegram does not answer; the stop time limit of EFB's service (`TimeoutStopSec` in systemd)
-  should allow for it.
+  most 5 minutes if Telegram or the server of saved files does not answer; the stop time limit of EFB's service
+  (`TimeoutStopSec` in systemd) should allow for it.
 - Every message the plugin bridges passes through unchanged.
 
 ## Requirements
@@ -79,6 +89,18 @@ enabled: true
 ```
 
 Only `chat` is required. The other values above are the defaults.
+
+To send saved pictures and videos, add the address of their folder, and the login if the server asks for one:
+
+```yaml
+saved_url: http://files.example.com/dav/qzone
+saved_user: someone
+saved_password_file: ~/.config/qzone-files   # readable only by you (mode 600)
+```
+
+The file holds the password, or a line `QQIMG_WEBDAV_PASSWORD=<password>` as for the upload password of
+[efb_qq_image_fallback](https://github.com/efbfork/efb_qq_image_fallback). It is read again for every file, so a new
+password needs no restart.
 
 ## Enable
 
