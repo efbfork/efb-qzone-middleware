@@ -236,7 +236,8 @@ class Mirror:
 
     def date_next(self) -> bool:
         """Edit the oldest message of a post from the feed's history sent by a version that did not start it with the
-        post's time, so that it does; False when there is none. Called only when no post waits to be sent.
+        post's time, so that it does; False when there is none. Called only when no post can be sent: none is left, or
+        a read is under way and the posts wait for its end.
 
         The edit sends the whole message again. If Telegram refuses it, also because a picture or video can no longer
         be fetched, the message stays as it is.

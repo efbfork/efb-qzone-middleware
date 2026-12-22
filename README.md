@@ -15,8 +15,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   album upload. Messages are sent 4 seconds apart.
 - The posts of the first full read start with their time in Beijing time (`YYYY-MM-DD HH:MM:SS`, monospace); posts
   found by later reads do not. Messages of such posts sent by a version without this line are edited to add it, one
-  every 4 seconds while no post waits to be sent. A message whose pictures or videos can no longer be fetched is left
-  as it is.
+  every 4 seconds while no post can be sent, because none is left or because a read is under way. A message whose
+  pictures or videos can no longer be fetched is left as it is.
 - Each poster gets a topic named after their nickname, created with their first post. The topic's first message is
   pinned. It shows their avatar, nickname, QQ number and a link to the bridged chat with them (for a linked group
   without topics, to their newest message there), or says that there is none. When the nickname changes, the topic is
