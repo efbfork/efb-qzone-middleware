@@ -33,9 +33,11 @@ class QzoneAuthor(BaseModel):
     thread_id = BigIntegerField()
     intro_id = BigIntegerField(null=True)  # the pinned first message
     pinned = BooleanField(default=False)  # Telegram answered the pin of the first message (pinned, or refused)
+    bot_id = BigIntegerField(null=True)  # the bot that sends their posts; None: chosen when their next post is sent
 
     class Meta:
         table_name = "qzone_author"
+        only_save_dirty = True  # so that saving a new name does not undo a change made to bot_id meanwhile
 
 
 class QzoneFetch(BaseModel):
@@ -52,7 +54,8 @@ class QzoneFetch(BaseModel):
 
 def create_tables() -> None:
     database.create_tables([QzonePost, QzoneAuthor, QzoneFetch], safe=True)
-    for table, field in (("qzone_post", QzonePost.dated), ("qzone_author", QzoneAuthor.refused)):
+    for field in (QzonePost.dated, QzoneAuthor.refused, QzoneAuthor.bot_id):
+        table = field.model._meta.table_name
         columns = {column.name for column in database.get_columns(table, schema=current_schema(database.obj))}
         if field.name not in columns:  # a table made by a version without it
             migrate(SchemaMigrator.from_database(database.obj).add_column(table, field.name, field))
