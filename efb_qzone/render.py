@@ -16,6 +16,8 @@ AUTHOR_RE = re.compile(r"qzone\.qq\.com/(\d+)/")
 LINK_RE = re.compile(r"https?://(user\.qzone\.qq\.com/\d+/(?:mood|blog|photo)/[0-9A-Za-z]+)")
 BEIJING = datetime.timezone(datetime.timedelta(hours=8))
 LONG_QUOTE = 300  # characters; a longer original is quoted collapsed
+# The whole text of an original that QQ does not hand out ("in internal testing", "cannot be viewed for now")
+STAND_INS = {"功能内测中，内容暂不支持查看。", "抱歉，此转发动态暂时无法查看。"}
 
 
 @dataclass(frozen=True)
@@ -86,16 +88,19 @@ def media_html(items: list[Media], dropped: frozenset[str]) -> str:
     return html + (f"<p><i>[{lost} 个图片或视频无法加载]</i></p>" if lost else "")
 
 
+def link_html(key: str | None) -> str:
+    """A link to the post in QQ Zone (for an album upload, to the album) made from ``key``, the row's like key for it."""
+    # A post's or blog's key is its address; an album upload's is .../batchphoto/<album>/<upload>
+    link = LINK_RE.fullmatch(re.sub(r"/batchphoto/([^/]+)/.+", r"/photo/\1", key or ""))
+    return f' <a href="https://{link[1]}">查看原动态</a>' if link else ""
+
+
 def more_html(pic: dict | None, key: str | None) -> str:
-    """The feed gives at most 9 pictures; say so when the post has more, with a link to the post in QQ Zone (for an
-    album upload, to the album) made from ``key``, the row's like key for it."""
+    """The feed gives at most 9 pictures; say so when the post has more, with a link to it."""
     shown, total = len((pic or {}).get("picdata") or []), (pic or {}).get("uploadnum") or 0
     if total <= shown:
         return ""
-    # A post's or blog's key is its address; an album upload's is .../batchphoto/<album>/<upload>
-    link = LINK_RE.fullmatch(re.sub(r"/batchphoto/([^/]+)/.+", r"/photo/\1", key or ""))
-    more = f' <a href="https://{link[1]}">查看原动态</a>' if link else ""
-    return f"<p><i>共 {total} 张照片，动态里只有前 {shown} 张</i>{more}</p>"
+    return f"<p><i>共 {total} 张照片，动态里只有前 {shown} 张</i>{link_html(key)}</p>"
 
 
 def render(
@@ -145,7 +150,9 @@ def render(
         video = (original.get("cell_video") or {}).get("videourl")
         shown = [Media("ov0", "video", video)] if video else []
         shown += photos((original.get("cell_pic") or {}).get("picdata"), "o", stills)
-        if quote.strip():
+        if quote.strip() in STAND_INS:
+            body = f"<i>QQ 没有提供原动态的内容</i>{link_html(comm.get('orglikekey'))}"
+        elif quote.strip():
             body = text_html(quote, faces, plain)
         else:  # Telegram refuses a quote without text
             kinds = {item.kind for item in shown}

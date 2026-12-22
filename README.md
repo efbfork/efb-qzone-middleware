@@ -12,7 +12,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   QQ faces (as the custom emoji the QQ plugin uses, or as emoji or `/name`), pictures and videos, shared links, and
   reposts shown as a quote with the original poster's name, followed by the original's pictures or video. A post with
   more pictures than the 9 the feed carries says so and links to the post in QQ Zone, or to the album if it is an
-  album upload. Messages are sent 4 seconds apart.
+  album upload. For some originals QQ gives only a notice that they cannot be viewed; the quote then says that QQ did
+  not provide the content and links to the original. Messages are sent 4 seconds apart.
 - A post sent more than an hour after it was posted starts with its time in Beijing time (`YYYY-MM-DD HH:MM:SS`,
   monospace). Messages of the first full read's posts sent by a version without this line are edited to add it, one
   every 4 seconds while no post can be sent, because none is left or because a read is under way. For an edit the

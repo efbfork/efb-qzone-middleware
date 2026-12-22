@@ -530,6 +530,23 @@ def test_repost_quotes_the_original_with_its_author_and_faces():
     assert render(placeholder, FACES)[0] == "<blockquote>不可见<cite>QQ 10002</cite></blockquote>"
 
 
+@pytest.mark.parametrize("words", [None, "转发者的话"], ids=["no words", "own words"])
+@pytest.mark.parametrize(
+    "stand_in", ["功能内测中，内容暂不支持查看。", "抱歉，此转发动态暂时无法查看。"], ids=["in testing", "not viewable"]
+)
+def test_a_repost_whose_original_qq_does_not_hand_out_links_to_it(stand_in, words):
+    hidden = {"cell_comm": {"appid": 311, "time": 0}, "cell_id": {"cellid": "x"}, "cell_summary": {"summary": stand_in}}
+    post = row("r6", 10001, "昵称A", 60, words, original=hidden)
+    post["comm"]["orglikekey"] = "http://user.qzone.qq.com/10002/mood/x"
+    assert render(post, FACES, dated=True) == (
+        "<p><code>1970-01-01 08:01:00</code></p>"
+        + (f"<p>{words}</p>" if words else "")
+        + "<blockquote><i>QQ 没有提供原动态的内容</i> "
+        '<a href="https://user.qzone.qq.com/10002/mood/x">查看原动态</a><cite>QQ 10002</cite></blockquote>',
+        [],
+    )
+
+
 def test_a_repost_of_an_original_without_text_or_pictures_shows_its_author_and_video():
     author_only = {
         "cell_comm": {"appid": 311, "subid": 0, "time": 40},
