@@ -27,8 +27,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   newest message there), or says that there is none. When the nickname changes, the topic is renamed and its first
   message edited to match.
 - If Telegram cannot fetch a picture or video from QQ, the plugin downloads it and uploads it instead. A file that
-  cannot be downloaded is left out, with a note in the message. If Telegram still refuses the message, it is sent as
-  text only.
+  cannot be downloaded is left out, with a note in the message and a warning in the log. If Telegram still refuses the
+  message, it is sent as text only.
 - QQ's links to videos expire 6 hours after the feed is read. Pictures and videos can be saved in a folder on a WebDAV
   server (`saved_url`, see [Configure](#configure)). A saved file is uploaded instead of using its link, for new messages
   and for edits. If the server has the folder but not the file (404), the link is used. If the folder is missing too, for

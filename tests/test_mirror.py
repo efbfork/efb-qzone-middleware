@@ -519,7 +519,11 @@ def test_a_post_that_keeps_timing_out_goes_without_its_files_or_is_left_out(etm,
     assert [files for files in uploads if files] == [{"p0": b"p0.jpg", "p1": b"p1.jpg"}]  # all but the videos
     ids = [post.id for post in QzonePost.select().order_by(QzonePost.time)]
     tail = "is sent without media or custom emoji after 4 failed tries"
-    assert warnings(caplog, "without media") == [f"QQ Zone post {ids[2]} {tail}", f"QQ Zone post {ids[3]} {tail}"]
+    assert warnings(caplog, "is sent without") == [
+        f"QQ Zone post {ids[0]} is sent without 1 of its 1 media files",  # neither its upload nor its link works
+        f"QQ Zone post {ids[2]} {tail}",
+        f"QQ Zone post {ids[3]} {tail}",
+    ]
     assert [post.error for post in QzonePost.select().order_by(QzonePost.time)] == [None, None, None, "Timed out", None]
 
     bot.do_api_request = send

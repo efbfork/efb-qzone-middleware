@@ -547,7 +547,10 @@ class Mirror:
             refused = error
         if len(files) < len(media):
             files |= {item.id: data for item in media if item.id not in files and (data := download(item.url))}
-            html, _ = build(dropped=frozenset(item.id for item in media if item.id not in files))
+            dropped = frozenset(item.id for item in media if item.id not in files)
+            if dropped:
+                log.warning("QQ Zone %s is sent without %d of its %d media files", name, len(dropped), len(media))
+            html, _ = build(dropped=dropped)
             try:
                 return self._send(thread_id, html, [item for item in media if item.id in files], files, edit)
             except BadRequest as error:
