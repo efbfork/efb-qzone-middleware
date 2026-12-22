@@ -303,7 +303,7 @@ def test_repost_quotes_the_original_with_its_author_and_faces():
         '<p>转发<tg-emoji emoji-id="5000">😢</tg-emoji> <b>＠被提及者</b>//：中间的话</p>'
         "<blockquote>原文😭[表情]<cite>原作者</cite></blockquote>"
         '<tg-collage><img src="tg://photo?id=o0"/><img src="tg://photo?id=o1"/></tg-collage>'
-        "<p><i>共 12 张照片，动态里只有前 2 张</i></p>"
+        '<p><i>共 12 张照片，动态里只有前 2 张</i> <a href="https://user.qzone.qq.com/10002/mood/orig">查看原动态</a></p>'
     )
     assert [(item.id, item.kind, item.url) for item in media] == [
         ("o0", "photo", "https://m.qpic.cn/psc?/A/P0/b&ek=1&s=1"),
@@ -315,6 +315,21 @@ def test_repost_quotes_the_original_with_its_author_and_faces():
     placeholder = row("r2", 10001, "昵称A", 70, original=hidden)
     placeholder["comm"]["orglikekey"] = "http://user.qzone.qq.com/10002/mood/x"
     assert render(placeholder, FACES)[0] == "<blockquote>不可见<cite>QQ 10002</cite></blockquote>"
+
+
+def test_a_repost_of_an_original_without_text_or_pictures_shows_its_author_and_video():
+    author_only = {
+        "cell_comm": {"appid": 311, "subid": 0, "time": 40},
+        "cell_id": {"cellid": "orig"},
+        "cell_userinfo": {"user": {"uin": 10002, "nickname": "原作者"}},
+    }
+    assert render(row("r4", 10001, "昵称A", 60, original=author_only), FACES)[0] == (
+        "<blockquote>[原动态没有可以显示的内容]<cite>原作者</cite></blockquote>"
+    )
+    video = author_only | {"cell_video": {"videourl": "https://photovideo.photo.qq.com/v.f20.mp4", "coverurl": {}}}
+    html, media = render(row("r5", 10001, "昵称A", 60, original=video), FACES)
+    assert html == '<blockquote>[视频]<cite>原作者</cite></blockquote><video src="tg://video?id=ov0"></video>'
+    assert [(item.id, item.kind, item.url) for item in media] == [("ov0", "video", video["cell_video"]["videourl"])]
 
 
 def test_a_repost_of_pictures_only_is_sent_with_its_author_and_pictures_also_if_refused_before(etm, monkeypatch):
@@ -365,3 +380,14 @@ def test_media_telegram_cannot_fetch_are_uploaded_or_left_out(etm, monkeypatch):
     assert post[3]["media"] == [{"id": "p0", "media": {"type": "photo", "media": "attach://p0"}}]
     assert list(post[4]) == ["p0"] and post[4]["p0"].filename == "p0.jpg"
     assert post[3]["html"] == '<p>两张图</p><img src="tg://photo?id=p0"/><p><i>[1 个图片或视频无法加载]</i></p>'
+
+
+def test_a_post_with_more_pictures_than_the_feed_links_to_it_in_qq_zone():
+    post = row("m2", 10001, "昵称A", 1, "十二张", 9)
+    post["pic"]["uploadnum"] = 12
+    post["comm"]["curlikekey"] = "http://user.qzone.qq.com/10001/mood/m2"
+    link = '<a href="https://user.qzone.qq.com/10001/mood/m2">查看原动态</a>'
+    assert render(post, {})[0].endswith(f"<p><i>共 12 张照片，动态里只有前 9 张</i> {link}</p>")
+
+    post["comm"]["curlikekey"] = "http://user.qzone.qq.com/10001/batchphoto/V1album/1700000000"  # an album upload
+    assert render(post, {})[0].endswith("<p><i>共 12 张照片，动态里只有前 9 张</i></p>")

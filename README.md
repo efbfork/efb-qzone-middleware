@@ -10,7 +10,9 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
 - After the first full read, it posts the stored posts oldest first, and it waits while a read is under way, so that
   posts found on a later page do not come after newer ones. Each post is one Telegram rich message: text,
   QQ faces (as the custom emoji the QQ plugin uses, or as emoji or `/name`), pictures and videos, shared links, and
-  reposts shown as a quote with the original poster's name. Messages are sent 4 seconds apart.
+  reposts shown as a quote with the original poster's name, followed by the original's pictures or video. A post with
+  more pictures than the 9 the feed carries says so and links to the post in QQ Zone. Messages are sent 4 seconds
+  apart.
 - Each poster gets a topic named after their nickname, created with their first post. The topic's first message is
   pinned. It shows their avatar, nickname, QQ number and a link to the bridged chat with them (for a linked group
   without topics, to their newest message there), or says that there is none. When the nickname changes, the topic is
