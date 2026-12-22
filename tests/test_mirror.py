@@ -26,7 +26,7 @@ from ehforwarderbot.channel import MasterChannel
 from peewee import SqliteDatabase
 from PIL import Image
 from telegram import InputFile
-from telegram.error import BadRequest, TimedOut
+from telegram.error import BadRequest, NetworkError, TimedOut
 
 from efb_qzone import QzoneMirrorMiddleware
 from efb_qzone import mirror as mirror_module
@@ -114,6 +114,7 @@ class FakeBot:
         self.log: list[tuple] = []
         self.crash_at: int | None = None
         self.refuse_urls = False
+        self.refuse_names: set[str] = set()
         self.pin_errors: list[Exception] = []
 
     @property
@@ -123,12 +124,22 @@ class FakeBot:
     def file_transfer_timeout(self, base, size):
         return transfer_timeout(base, size, 10)
 
+    def send_chat_action(self, chat_id, action):
+        pass
+
+    def check_name(self, name):
+        if name in self.refuse_names:
+            self.log.append(("refused", None, name))
+            raise BadRequest("Bad Request: name must be non-empty")
+
     def create_forum_topic(self, chat_id, name):
+        self.check_name(name)
         thread = next(self.ids)
         self.log.append(("topic", thread, name))
         return SimpleNamespace(message_thread_id=thread)
 
     def edit_forum_topic(self, chat_id, message_thread_id, name):
+        self.check_name(name)
         self.log.append(("rename", message_thread_id, name))
 
     def pin_chat_message(self, chat_id, message_id, disable_notification):
@@ -206,6 +217,18 @@ def drain(mirror: Mirror) -> None:
         pass
     while mirror.send_next():
         pass
+
+
+def run_send_loop(mirror: Mirror) -> None:
+    """Run the send loop until it has nothing to send."""
+    errors = itertools.count(1)
+
+    def wait(delay):
+        assert delay != mirror_module.ERROR_DELAY or next(errors) < 50, "the same post is tried for ever"
+        return delay == mirror_module.IDLE_DELAY
+
+    mirror.stopped = SimpleNamespace(wait=wait)
+    mirror.send_loop()
 
 
 def sent_texts(bot: FakeBot) -> list[str]:
@@ -333,6 +356,126 @@ def test_a_pin_that_times_out_is_tried_again_before_the_post(etm):
     intro, post = bot.sends
     assert [entry[0] for entry in bot.log] == ["topic", "send", "pin", "send"] and ("pin", intro[2]) in bot.log
     assert "A 的第一条" in post[3]["html"]
+
+
+def test_a_topic_has_the_qq_number_as_its_name_if_telegram_refuses_the_nickname(etm):
+    blank = "\u200b"  # not removed by strip()
+    qq = FakeQQ({"": ([A0, row("d1", 10004, blank, 1, "D 的第一条")], "")})
+    bot = FakeBot()
+    bot.refuse_names = {blank}
+    drain(Mirror(CHAT, 600, bot, qq))
+    later = [row("d2", 10004, blank, 60, "D 的第二条")]
+    later += [row(f"a{n}", 10001, blank, 60 + n, f"A 改名后第 {n} 条") for n in (1, 2)]  # changes to such a nickname
+    qq.pages = {"": ([*later[::-1], A0], "")}
+    drain(Mirror(CHAT, 600, bot, qq))  # after a restart
+
+    def names():
+        return [(entry[0], entry[2]) for entry in bot.log if entry[0] in ("topic", "rename", "refused")]
+
+    created = [("refused", blank), ("topic", "10004"), ("topic", "昵称A")]
+    renamed = [("refused", blank), ("rename", "10001")]
+    assert names() == created + renamed  # each refused once, not again with every later post
+    assert "<h3>10004</h3>" in bot.sends[0][3]["html"]
+    assert len(bot.sends) == 2 + 5 and not QzonePost.select().where(QzonePost.message_id.is_null()).exists()
+
+    qq.pages = {"": ([row("d3", 10004, "昵称D", 70, "D 的第三条"), later[-1]], "")}
+    drain(Mirror(CHAT, 600, bot, qq))
+    assert names() == created + renamed + [("rename", "昵称D")]
+    assert [author.name for author in QzoneAuthor.select().order_by(QzoneAuthor.uin)] == ["10001", "昵称D"]
+
+
+@pytest.mark.parametrize("refused", ["topic", "QQ：10001", "A 的第一条"], ids=["topic", "first message", "post"])
+def test_a_post_telegram_refuses_is_recorded_and_the_next_one_is_sent(etm, monkeypatch, refused):
+    answer_downloads(monkeypatch, {})
+    bot = FakeBot()
+    send = bot.do_api_request
+
+    def request(endpoint, api_kwargs, **timeouts):
+        if refused in api_kwargs["rich_message"]["html"]:
+            raise BadRequest("Refused")
+        return send(endpoint, api_kwargs, **timeouts)
+
+    bot.do_api_request = request
+    if refused == "topic":
+        bot.refuse_names = {"昵称A", "10001"}
+    mirror = Mirror(CHAT, 600, bot, FakeQQ({"": ([C1, A0], "")}))
+    assert not mirror.fetch_page()
+    run_send_loop(mirror)
+
+    assert sent_texts(bot) == ["C 的说说"]
+    error = "Name must be non-empty" if refused == "topic" else "Refused"
+    assert [post.error for post in QzonePost.select().order_by(QzonePost.time)] == [error, None]
+
+
+def test_a_post_that_keeps_timing_out_goes_without_its_files_or_is_left_out(etm, monkeypatch, tmp_path):
+    def video(number):
+        return {"videourl": f"https://photovideo.photo.qq.com/{number}.f20.mp4"}
+
+    rows = [
+        row("t1", 10001, "昵称A", 1, "已保存", video=video(1)),
+        row("t2", 10001, "昵称A", 2, "相册", pic={"picdata": [picture(2), clip(3)]}),
+        row("t3", 10001, "昵称A", 3, "未保存", video=video(4)),
+        row("t4", 10001, "昵称A", 4, "没有回答", 1),
+        B3,
+    ]
+    answer_downloads(monkeypatch, {video(4)["videourl"]: ("video/mp4", b"linked", 6)})  # the other links have expired
+    bot = FakeBot()
+    send, tries = bot.do_api_request, []
+
+    def request(endpoint, api_kwargs, **timeouts):
+        rich = api_kwargs["rich_message"]
+        files = [key for key, value in api_kwargs.items() if isinstance(value, InputFile)]
+        if any("photovideo" in item["media"]["media"] for item in rich.get("media", [])):
+            raise BadRequest("Rich_message_video_no_media_found")
+        if files or "没有回答" in rich["html"]:
+            tries.append(files or len(rich.get("media", [])))
+            raise TimedOut
+        return send(endpoint, api_kwargs, **timeouts)
+
+    bot.do_api_request = request
+    mirror = Mirror(CHAT, 600, bot, FakeQQ({"": (rows[::-1], "")}), saved=tmp_path)
+    assert not mirror.fetch_page()
+    for post in QzonePost.select().where(QzonePost.time <= 2):
+        (tmp_path / f"{post.id}.mp4").write_bytes(b"saved")
+    run_send_loop(mirror)
+
+    assert tries == [["v0"]] * 3 + [["p1"]] * 3 + [["v0"]] * 4 + [1, 1, 1, 1, 0]
+    posts = [rich for *_, rich, _ in bot.sends if "<h3>" not in rich["html"]]
+    lost = "<p><i>[1 个图片或视频无法加载]</i></p>"
+    assert [rich["html"].split("</p>", 1)[1] for rich in posts] == [  # after the time
+        f"<p>已保存</p>{lost}",
+        '<p>相册</p><tg-collage><img src="tg://photo?id=p0"/><img src="tg://photo?id=p1"/></tg-collage>',
+        f"<p>未保存</p>{lost}",
+        "<p>B 的说说</p>",
+    ]
+    assert [post.error for post in QzonePost.select().order_by(QzonePost.time)] == [None, None, None, "Timed out", None]
+
+
+def test_posts_wait_unchanged_until_an_outage_is_over(etm, tmp_path):
+    video = {"videourl": "https://photovideo.photo.qq.com/1.f20.mp4"}
+    bot = FakeBot()
+    calls = itertools.count(1)
+
+    def during_outage(call):
+        def answer(*args, **kwargs):
+            if 3 < next(calls) <= 24:  # from the first post on, after its topic is made
+                raise NetworkError("httpx.ConnectError: All connection attempts failed")
+            return call(*args, **kwargs)
+
+        return answer
+
+    for name in ("create_forum_topic", "pin_chat_message", "do_api_request", "send_chat_action"):
+        setattr(bot, name, during_outage(getattr(bot, name)))
+    qq = FakeQQ({"": ([B3, row("o1", 10001, "昵称A", 1, "有视频", video=video)], "")})
+    mirror = Mirror(CHAT, 600, bot, qq, saved=tmp_path)
+    assert not mirror.fetch_page()
+    (tmp_path / f"{QzonePost.get(QzonePost.time == 1).id}.mp4").write_bytes(b"saved")
+    run_send_loop(mirror)
+
+    assert next(calls) > 24
+    assert [entry[0] for entry in bot.log] == ["topic", "send", "pin", "send"] * 2
+    assert bot.sends[1][4]["v0"].input_file_content == b"saved"
+    assert not QzonePost.select().where(QzonePost.error.is_null(False)).exists()
 
 
 def test_repost_quotes_the_original_with_its_author_and_faces():
@@ -484,6 +627,7 @@ def test_messages_of_history_posts_sent_by_an_older_version_are_edited_once_afte
     for message_id, post in enumerate((old, pictured, live), 1):  # sent by the older version, which had no column
         QzonePost.update(message_id=message_id).where(QzonePost.key == post["comm"]["ugckey"]).execute()
     database.execute_sql("ALTER TABLE qzone_post DROP COLUMN dated")
+    database.execute_sql("ALTER TABLE qzone_author DROP COLUMN refused")  # nor this one
 
     monkeypatch.setattr(mirror_module, "START_DELAY", 0)
     answer_downloads(monkeypatch, {})

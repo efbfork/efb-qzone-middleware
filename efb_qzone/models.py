@@ -29,6 +29,7 @@ class QzoneAuthor(BaseModel):
 
     uin = BigIntegerField(primary_key=True)
     name = TextField()  # the topic name last set
+    refused = TextField(null=True)  # the nickname Telegram does not take as a topic name, so that name is the QQ number
     thread_id = BigIntegerField()
     intro_id = BigIntegerField(null=True)  # the pinned first message
     pinned = BooleanField(default=False)  # Telegram answered the pin of the first message (pinned, or refused)
@@ -51,7 +52,8 @@ class QzoneFetch(BaseModel):
 
 def create_tables() -> None:
     database.create_tables([QzonePost, QzoneAuthor, QzoneFetch], safe=True)
-    columns = {column.name for column in database.get_columns("qzone_post", schema=current_schema(database.obj))}
-    if "dated" not in columns:  # a table made by a version without it
-        migrate(SchemaMigrator.from_database(database.obj).add_column("qzone_post", "dated", QzonePost.dated))
+    for table, field in (("qzone_post", QzonePost.dated), ("qzone_author", QzoneAuthor.refused)):
+        columns = {column.name for column in database.get_columns(table, schema=current_schema(database.obj))}
+        if field.name not in columns:  # a table made by a version without it
+            migrate(SchemaMigrator.from_database(database.obj).add_column(table, field.name, field))
     QzoneFetch.get_or_create(id=1)

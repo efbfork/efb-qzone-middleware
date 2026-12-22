@@ -9,6 +9,7 @@ import logging
 import threading
 import time
 import urllib.request
+from collections import Counter
 from contextlib import ExitStack
 from functools import partial
 from io import BytesIO
@@ -20,7 +21,7 @@ from ehforwarderbot import coordinator
 from peewee import fn
 from PIL import Image
 from telegram import InputFile
-from telegram.error import BadRequest, RetryAfter
+from telegram.error import BadRequest, NetworkError, RetryAfter
 
 from .models import QzoneAuthor, QzoneFetch, QzonePost, create_tables
 from .render import Media, render, render_intro
@@ -37,6 +38,7 @@ ERROR_DELAY = 60
 FEED_TIMEOUT = 90
 STOP_WAIT = 300  # seconds; EFB's stop waits at most this long for the call to Telegram under way
 MAX_REFUSALS = 5  # refused or failed reads of one saved page in a row before it is given up
+MAX_TRIES = 3  # tries that fail while Telegram answers other calls; then a post goes without its saved videos
 MAX_DOWNLOAD = 50 * 1024 * 1024  # bytes; larger pictures or videos are not downloaded, as they are kept in memory
 TOPIC_NAME_LIMIT = 128
 EXTENSIONS = {"photo": "jpg", "video": "mp4"}
@@ -105,6 +107,7 @@ class Mirror:
         self.sending = threading.Lock()  # held while a post is sent, until the result is saved
         self.last_send = 0.0
         self.refusals = 0
+        self.tries = Counter()  # failed tries by post id, without those during an outage
 
     @property
     def bot_manager(self):
@@ -277,16 +280,37 @@ class Mirror:
             return False
         post.dated = time.time() - post.time > LATE
         row = json.loads(post.raw)
-        thread = self.topic(post.uin, row["userinfo"]["user"].get("nickname"))
         try:
+            thread = self.topic(post.uin, row["userinfo"]["user"].get("nickname"))
             build = partial(render, row, self.qq.qq_face_map(), post.dated)
-            post.message_id = self.send_rich(thread, build, post_id=post.id)
-        except BadRequest as error:  # Telegram refuses this post for good: note why and go on
-            log.warning("QQ Zone post %s was refused: %s", post.key, error)
+            post.message_id = self.send_post(post.id, thread, build)
+        except NetworkError as error:  # BadRequest, Telegram's refusal, is one of them
+            if not isinstance(error, BadRequest) and not self.out_of_tries(post.id):
+                raise
+            log.warning("QQ Zone post %s cannot be sent, going on without it: %s", post.key, error)
             post.error = str(error)
         with connection_scope(database):
             post.save(only=[QzonePost.message_id, QzonePost.error, QzonePost.dated])
         return True
+
+    def send_post(self, post_id: int, thread_id: int, build) -> int:
+        """Send a post and return its message's id. After MAX_TRIES failed tries it goes without its saved videos, and
+        after one more as text only."""
+        if self.tries[post_id] < MAX_TRIES:
+            return self.send_rich(thread_id, build, post_id=post_id)
+        media = frozenset(item.id for item in build()[1])
+        if self.tries[post_id] == MAX_TRIES:
+            return self.send_rich(thread_id, partial(build, stills=media))
+        return self._send(thread_id, build(dropped=media, plain=True)[0], [], {}, None)
+
+    def out_of_tries(self, post_id: int) -> bool:
+        """Count a try of the post that failed without a refusal; True after the one as text only. In an outage the
+        call made here fails too: its error goes up, the try is not counted and the post waits. The call is one that a
+        local Bot API server passes on to Telegram (it answers getMe, for example, by itself)."""
+        self.pace()
+        self.bot_manager._bot.send_chat_action(chat_id=self.chat, action="typing")
+        self.tries[post_id] += 1
+        return self.tries[post_id] > MAX_TRIES + 1
 
     def date_next(self) -> bool:
         """Edit the oldest message of a post from the feed's history sent by a version that did not start it with the
@@ -318,19 +342,17 @@ class Mirror:
 
     def topic(self, uin: int, nickname: str | None) -> int:
         """The poster's topic: created with a pinned first message on their first post. When they rename, the topic
-        and that message take the new name."""
+        and that message take the new name. The name is their QQ number if Telegram refuses the nickname."""
         name = topic_name(nickname, uin)
         with connection_scope(database):
             author = QzoneAuthor.get_or_none(QzoneAuthor.uin == uin)
         if author is None:
-            self.pace()
-            topic = self.bot_manager.create_forum_topic(chat_id=self.chat, name=name)
-            with connection_scope(database):
-                author = QzoneAuthor.create(uin=uin, name=name, thread_id=topic.message_thread_id)
-        elif author.name != name:
+            author = self.create_topic(uin, name)
+        elif name not in (author.name, author.refused):
             self.rename(author, name)
         if author.intro_id is None:
-            author.intro_id = self.send_rich(author.thread_id, partial(render_intro, uin, name, self.chat_link(uin)))
+            build = partial(render_intro, uin, author.name, self.chat_link(uin))
+            author.intro_id = self.send_rich(author.thread_id, build)
             with connection_scope(database):
                 author.save()
         if not author.pinned:  # a timeout or network error goes up: the post waits and the pin is tried again
@@ -346,14 +368,30 @@ class Mirror:
                 author.save()
         return author.thread_id
 
-    def rename(self, author: QzoneAuthor, name: str) -> None:
-        """Rename the poster's topic and edit its first message to show the new name."""
+    def create_topic(self, uin: int, name: str, refused: str | None = None) -> QzoneAuthor:
+        """Create the poster's topic, named by their QQ number if Telegram refuses ``name``."""
+        self.pace()
+        try:
+            topic = self.bot_manager.create_forum_topic(chat_id=self.chat, name=name)
+        except BadRequest as error:
+            if name == str(uin):
+                raise
+            log.warning("QQ Zone topic for %s could not have their nickname as its name: %s", uin, error)
+            return self.create_topic(uin, str(uin), refused=name)
+        with connection_scope(database):
+            return QzoneAuthor.create(uin=uin, name=name, refused=refused, thread_id=topic.message_thread_id)
+
+    def rename(self, author: QzoneAuthor, name: str, refused: str | None = None) -> None:
+        """Rename the poster's topic, to their QQ number if Telegram refuses ``name``, and edit its first message to
+        show the new name."""
         try:
             self.pace()
             self.bot_manager.edit_forum_topic(chat_id=self.chat, message_thread_id=author.thread_id, name=name)
         except BadRequest as error:  # a timeout or network error goes up: the post waits and the rename is tried again
             if "Topic_not_modified" not in str(error):
                 log.warning("QQ Zone topic %s could not be renamed: %s", author.thread_id, error)
+                if name != str(author.uin):
+                    self.rename(author, str(author.uin), refused=name)
                 return
         if author.intro_id is not None:  # a timeout or network error goes up: the post waits and this is tried again
             build = partial(render_intro, author.uin, name, self.chat_link(author.uin))
@@ -362,7 +400,7 @@ class Mirror:
             except BadRequest as error:  # Telegram will not edit it, e.g. it was deleted: only the topic is renamed
                 log.warning("QQ Zone topic %s: its first message could not be edited: %s", author.thread_id, error)
         with connection_scope(database):
-            author.name = name
+            author.name, author.refused = name, refused
             author.save()
 
     @staticmethod
