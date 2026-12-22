@@ -7,19 +7,27 @@ import asyncio
 import datetime
 import io
 import itertools
+import queue
 import threading
 import urllib.request
+from concurrent.futures import CancelledError
 from http.client import HTTPResponse
+from time import monotonic
 from types import SimpleNamespace
+from unittest.mock import Mock
 from urllib.error import HTTPError
 
 import pytest
 from efb_telegram_master.db import ChatAssoc, MsgLog, SlaveChatInfo, TopicAssoc, database
+from ehforwarderbot import __main__ as efb
+from ehforwarderbot import coordinator, utils
+from ehforwarderbot.channel import MasterChannel
 from peewee import SqliteDatabase
 from PIL import Image
 from telegram import InputFile
 from telegram.error import BadRequest, TimedOut
 
+from efb_qzone import QzoneMirrorMiddleware
 from efb_qzone import mirror as mirror_module
 from efb_qzone.mirror import Mirror
 from efb_qzone.models import QzoneAuthor, QzonePost, create_tables
@@ -583,3 +591,42 @@ def test_videos_among_the_pictures_are_sent_as_videos_or_else_as_their_still_pic
         '<blockquote>[视频]<cite>原作者</cite></blockquote><video src="tg://video?id=o0"></video>',
         '<blockquote>[图片]<cite>原作者</cite></blockquote><img src="tg://photo?id=o0"/>',
     ]
+
+
+@pytest.mark.parametrize("under_way, answered", [(1, True), (2, True), (2, False)], ids=["intro", "post", "no answer"])
+def test_efb_stops_after_the_message_under_way_is_saved(etm, monkeypatch, tmp_path, under_way, answered):
+    bot, qq = FakeBot(), FakeQQ({"": ([A2, A0], "")})
+    sending, answers = threading.Event(), queue.Queue()
+    send = bot.do_api_request
+
+    def slow_send(*args, **kwargs):
+        message = send(*args, **kwargs)
+        if len(bot.sends) == under_way:  # Telegram has the message; its answer is not here yet
+            sending.set()
+            if answers.get(timeout=5) == "cut off":
+                raise CancelledError
+        return message
+
+    bot.do_api_request = slow_send
+    master = Mock(spec=MasterChannel, bot_manager=bot, stop_polling=lambda: answers.put("cut off"))  # as ETM's does
+    monkeypatch.setattr(coordinator, "master", master, raising=False)
+    monkeypatch.setattr(coordinator, "slaves", {"milkice.qq": SimpleNamespace(QQClient=qq)})
+    monkeypatch.setattr(efb, "exit_event", threading.Event())
+    monkeypatch.setattr(efb, "signal_call_counter", 0)
+    monkeypatch.setattr(mirror_module, "START_DELAY", 0)
+    monkeypatch.setattr(mirror_module, "IDLE_DELAY", 0.01)
+    monkeypatch.setattr(mirror_module, "STOP_WAIT", 3 if answered else 0.1, raising=False)
+    monkeypatch.setenv("EFB_DATA_PATH", str(tmp_path))
+    utils.get_config_path("qzone.mirror").write_text(f"chat: {CHAT}")
+    QzoneMirrorMiddleware()
+    assert sending.wait(5)
+    if answered:
+        threading.Timer(0.2, answers.put, ["answer"]).start()
+    start = monotonic()
+    efb.stop_gracefully()  # on SIGTERM
+    assert monotonic() - start < 2
+    assert len(bot.sends) == under_way  # no other message was started
+
+    drain(Mirror(CHAT, 600, bot, qq))  # after the restart
+    assert sent_texts(bot) == ["A 的第一条"] * (1 if answered else 2) + ["A 的第二条"]
+    assert len(bot.sends) == (3 if answered else 4)

@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import threading
 
-from ehforwarderbot import Message, utils
+from ehforwarderbot import Message, coordinator, utils
 from ehforwarderbot.middleware import Middleware
 from ehforwarderbot.types import InstanceID, ModuleID
 from ruamel.yaml import YAML
@@ -22,7 +22,7 @@ log = logging.getLogger(__name__)
 
 
 class QzoneMirrorMiddleware(Middleware):
-    """Passes every message through unchanged; only starts the mirror."""
+    """Passes every message through unchanged; only starts and stops the mirror."""
 
     middleware_id = ModuleID("qzone.mirror")
     middleware_name = "QQ Zone Mirror"
@@ -36,6 +36,15 @@ class QzoneMirrorMiddleware(Middleware):
             log.info("QQ Zone mirror: turned off or no chat in %s; staying idle", path)
             return
         self.mirror = Mirror(int(config["chat"]), int(config.get("poll_interval", 600)), saved=path.parent / "media")
+        # EFB does not tell middlewares that it stops, only channels, the master first. ETM then cuts off its bot's
+        # calls; one of the mirror's would leave a message that it does not know of and sends again after the restart.
+        stop_master = coordinator.master.stop_polling
+
+        def stop_polling() -> None:
+            self.mirror.stop()
+            stop_master()
+
+        coordinator.master.stop_polling = stop_polling
         threading.Thread(target=self.mirror.run, name="qzone mirror", daemon=True).start()
 
     def process_message(self, message: Message) -> Message | None:

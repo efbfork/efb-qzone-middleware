@@ -33,11 +33,16 @@ SEND_INTERVAL = 4  # seconds between messages; Telegram allows about 20 a minute
 IDLE_DELAY = 30
 ERROR_DELAY = 60
 FEED_TIMEOUT = 90
+STOP_WAIT = 300  # seconds; EFB's stop waits at most this long for the call to Telegram under way
 MAX_REFUSALS = 5  # refused or failed reads of one saved page in a row before it is given up
 MAX_MEDIA = 50 * 1024 * 1024  # bytes; larger pictures or videos are left out
 TOPIC_NAME_LIMIT = 128
 EXTENSIONS = {"photo": "jpg", "video": "mp4"}
 MIME_TYPES = {"photo": "image/", "video": "video/"}
+
+
+class Stopped(Exception):
+    """EFB is stopping, so no more calls to Telegram may start."""
 
 
 class Unconfirmed(Exception):
@@ -95,6 +100,7 @@ class Mirror:
         self.saved = saved  # the folder of saved videos
         self._bot_manager, self._qq = bot_manager, qq
         self.stopped = threading.Event()
+        self.sending = threading.Lock()  # held while a post is sent, until the result is saved
         self.last_send = 0.0
         self.refusals = 0
 
@@ -119,6 +125,13 @@ class Mirror:
             return
         threading.Thread(target=self.send_loop, name="qzone mirror send", daemon=True).start()
         self.fetch_loop()
+
+    def stop(self) -> None:
+        """Let no more calls to Telegram start, and wait until the one under way is answered and its result saved."""
+        if not self.stopped.is_set():
+            self.stopped.set()
+            if not self.sending.acquire(timeout=STOP_WAIT):
+                log.warning("QQ Zone mirror stops without Telegram's answer; the post under way may be sent again")
 
     # Reading the feed
 
@@ -226,7 +239,10 @@ class Mirror:
     def send_loop(self) -> None:
         while True:
             try:
-                delay = 0 if self.send_next() or self.date_next() else IDLE_DELAY
+                with self.sending:
+                    delay = 0 if self.send_next() or self.date_next() else IDLE_DELAY
+            except Stopped:
+                return
             except RetryAfter as error:
                 retry = error.retry_after
                 delay = retry.total_seconds() if isinstance(retry, datetime.timedelta) else float(retry)
@@ -465,6 +481,7 @@ class Mirror:
         return message["message_id"]
 
     def pace(self) -> None:
-        """Space this plugin's calls into the group SEND_INTERVAL apart."""
-        self.stopped.wait(max(0.0, self.last_send + SEND_INTERVAL - time.monotonic()))
+        """Space this plugin's calls into the group SEND_INTERVAL apart, and let none start once EFB is stopping."""
+        if self.stopped.wait(max(0.0, self.last_send + SEND_INTERVAL - time.monotonic())):
+            raise Stopped
         self.last_send = time.monotonic()

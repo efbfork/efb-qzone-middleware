@@ -34,6 +34,10 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   plugin does not save videos there itself.
 - A picture that holds a video is sent as that video, from the saved file or else downloaded from its link. If neither
   works, its still picture is sent.
+- When EFB stops, the plugin starts no more calls to Telegram and waits for the one under way, so that its result is
+  saved before ETM shuts down and the message is not sent again after the restart. That is a matter of seconds, or at
+  most 5 minutes if Telegram does not answer; the stop time limit of EFB's service (`TimeoutStopSec` in systemd)
+  should allow for it.
 - Every message the plugin bridges passes through unchanged.
 
 ## Requirements
