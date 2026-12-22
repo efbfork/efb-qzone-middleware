@@ -13,8 +13,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   reposts shown as a quote with the original poster's name, followed by the original's pictures or video. A post with
   more pictures than the 9 the feed carries says so and links to the post in QQ Zone, or to the album if it is an
   album upload. Messages are sent 4 seconds apart.
-- The posts of the first full read start with their time in Beijing time (`YYYY-MM-DD HH:MM:SS`, monospace); posts
-  found by later reads do not. Messages of such posts sent by a version without this line are edited to add it, one
+- A post sent more than an hour after it was posted starts with its time in Beijing time (`YYYY-MM-DD HH:MM:SS`,
+  monospace). Messages of the first full read's posts sent by a version without this line are edited to add it, one
   every 4 seconds while no post can be sent, because none is left or because a read is under way. For an edit the
   plugin downloads the pictures and videos, checks them and uploads them, so that Telegram never fetches something
   else in their place. The message is left as it is when QQ does not give one of them, answers with another type of

@@ -31,6 +31,7 @@ QQ_CHANNEL = "milkice.qq"
 START_DELAY = 60  # let ETM and the QQ client finish starting
 PAGE_DELAY = 10  # seconds between the pages of one pass; the feed is read with the user's own QQ login
 SEND_INTERVAL = 4  # seconds between messages; Telegram allows about 20 a minute in one group
+LATE = 3600  # seconds; a post sent later than this after it was posted starts with its time
 IDLE_DELAY = 30
 ERROR_DELAY = 60
 FEED_TIMEOUT = 90
@@ -272,10 +273,9 @@ class Mirror:
                 .order_by(QzonePost.time, QzonePost.id.desc())  # a page lists newest first
                 .first()
             )
-            history = history_end().scalar()
         if post is None:
             return False
-        post.dated = post.time <= history  # a post from the feed's history starts with its time
+        post.dated = time.time() - post.time > LATE
         row = json.loads(post.raw)
         thread = self.topic(post.uin, row["userinfo"]["user"].get("nickname"))
         try:

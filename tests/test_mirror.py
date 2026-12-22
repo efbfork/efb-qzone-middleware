@@ -446,18 +446,24 @@ def test_a_post_with_more_pictures_than_the_feed_links_to_it_in_qq_zone():
     assert render(post, {})[0].endswith(f"<p><i>共 12 张照片，动态里只有前 9 张</i> {link}</p>")
 
 
-def test_posts_of_the_feeds_history_start_with_their_time_and_new_posts_do_not(etm):
+def test_posts_sent_more_than_an_hour_late_start_with_their_time(etm):
+    now = int(datetime.datetime.now().timestamp())
+    late, on_time = row("l1", 10001, "昵称A", now - 3700, "晚了"), row("t1", 10002, "昵称B", now - 3500, "准时")
     qq = FakeQQ({"": ([A2, A0], "")})
     bot = FakeBot()
     mirror = Mirror(CHAT, 600, bot, qq)
     assert not mirror.fetch_page()  # the first read
-    qq.pages = {"": ([B3, A2], "")}  # a later read finds B3
+    qq.pages = {"": ([on_time, late, A2], "")}  # a later read
     drain(mirror)
 
-    a0, a2, b3 = [rich["html"] for _, _, _, rich, _ in bot.sends if "<h3>" not in rich["html"]]
-    assert a0 == "<p><code>1970-01-01 08:00:50</code></p><p>A 的第一条</p>"  # Beijing time
-    assert a2.startswith("<p><code>1970-01-01 08:03:20</code></p><p>A 的第二条</p>")
-    assert b3 == "<p>B 的说说</p>"
+    texts = [rich["html"] for _, _, _, rich, _ in bot.sends if "<h3>" not in rich["html"]]
+    beijing = datetime.timezone(datetime.timedelta(hours=8))
+    assert texts == [
+        "<p><code>1970-01-01 08:00:50</code></p><p>A 的第一条</p>",
+        "<p><code>1970-01-01 08:03:20</code></p><p>A 的第二条</p>",
+        f"<p><code>{datetime.datetime.fromtimestamp(now - 3700, beijing):%Y-%m-%d %H:%M:%S}</code></p><p>晚了</p>",
+        "<p>准时</p>",
+    ]
     assert not [entry for entry in bot.log if entry[0] == "edit"]
 
 
@@ -493,7 +499,7 @@ def test_messages_of_history_posts_sent_by_an_older_version_are_edited_once_afte
     kinds = [entry[0] for entry in bot.log]
     assert kinds == ["topic", "send", "pin", "send", "edit"]  # the new post first
     assert bot.log[-1][1] == 1 and bot.log[-1][2] == {"html": "<p><code>2023-11-15 06:13:20</code></p><p>旧的</p>"}
-    assert [post.dated for post in QzonePost.select().order_by(QzonePost.time)] == [True, False, None, False]
+    assert [post.dated for post in QzonePost.select().order_by(QzonePost.time)] == [True, False, None, True]
     assert not Mirror(CHAT, 600, bot, qq).date_next()  # a restart edits nothing again
 
 
