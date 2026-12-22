@@ -5,6 +5,7 @@ Feed rows are synthetic and shaped like the real ones (field paths of the friend
 
 import asyncio
 import datetime
+import hashlib
 import io
 import itertools
 import queue
@@ -69,6 +70,11 @@ def row(cell: str, uin: int, nick: str, time: int, text: str | None = None, pict
     return post | extra
 
 
+def saved(folder, post: dict, name: str):
+    """The path of a saved picture or video of the post; ``name`` is its media id with the ending."""
+    return folder / f"{hashlib.sha256(post['comm']['ugckey'].encode()).hexdigest()}-{name}"
+
+
 A0 = row("a0", 10001, "昵称A", 50, "A 的第一条")
 C1 = row("c1", 10003, "昵称C", 100, "C 的说说")
 A2 = row("a2", 10001, "昵称A", 200, "A 的第二条")
@@ -113,7 +119,7 @@ class FakeBot:
         self.ids = itertools.count(1000)
         self.log: list[tuple] = []
         self.crash_at: int | None = None
-        self.refuse_urls = False
+        self.refuse_urls = ""  # refuses URLs that contain this
         self.refuse_names: set[str] = set()
         self.pin_errors: list[Exception] = []
 
@@ -150,12 +156,14 @@ class FakeBot:
     def do_api_request(self, endpoint, api_kwargs, read_timeout, write_timeout):
         assert endpoint in ("sendRichMessage", "editMessageText") and api_kwargs["chat_id"] == CHAT
         rich = api_kwargs["rich_message"]
-        if self.refuse_urls and any(item["media"]["media"].startswith("https://") for item in rich.get("media", [])):
+        if self.refuse_urls and any(self.refuse_urls in item["media"]["media"] for item in rich.get("media", [])):
             raise BadRequest("Rich_message_photo_no_media_found")
         files = {key: value for key, value in api_kwargs.items() if isinstance(value, InputFile)}
         for file in files.values():
             if not isinstance(file.input_file_content, bytes):  # an open file, read by the upload
                 file.input_file_content = file.input_file_content.read()
+            if file.input_file_content == b"refused":
+                raise BadRequest("Photo_invalid_dimensions")
         self.timeouts = (read_timeout, write_timeout)
         if endpoint == "editMessageText":
             self.log.append(("edit", api_kwargs["message_id"], rich, files))
@@ -420,23 +428,22 @@ def test_a_post_that_keeps_timing_out_goes_without_its_files_or_is_left_out(etm,
     ]
     answer_downloads(monkeypatch, {video(4)["videourl"]: ("video/mp4", b"linked", 6)})  # the other links have expired
     bot = FakeBot()
+    bot.refuse_urls = "photovideo"
     send, tries = bot.do_api_request, []
 
     def request(endpoint, api_kwargs, **timeouts):
         rich = api_kwargs["rich_message"]
-        files = [key for key, value in api_kwargs.items() if isinstance(value, InputFile)]
-        if any("photovideo" in item["media"]["media"] for item in rich.get("media", [])):
-            raise BadRequest("Rich_message_video_no_media_found")
-        if files or "没有回答" in rich["html"]:
-            tries.append(files or len(rich.get("media", [])))
+        videos = [key for key, value in api_kwargs.items() if isinstance(value, InputFile) and ".mp4" in value.filename]
+        if videos or "没有回答" in rich["html"]:
+            tries.append(videos or len(rich.get("media", [])))
             raise TimedOut
         return send(endpoint, api_kwargs, **timeouts)
 
     bot.do_api_request = request
     mirror = Mirror(CHAT, 600, bot, FakeQQ({"": (rows[::-1], "")}), saved=tmp_path)
     assert not mirror.fetch_page()
-    for post in QzonePost.select().where(QzonePost.time <= 2):
-        (tmp_path / f"{post.id}.mp4").write_bytes(b"saved")
+    for post, name in ((rows[0], "v0.mp4"), (rows[1], "p0.jpg"), (rows[1], "p1.mp4"), (rows[1], "p1.jpg")):
+        saved(tmp_path, post, name).write_bytes(name.encode())
     run_send_loop(mirror)
 
     assert tries == [["v0"]] * 3 + [["p1"]] * 3 + [["v0"]] * 4 + [1, 1, 1, 1, 0]
@@ -448,6 +455,8 @@ def test_a_post_that_keeps_timing_out_goes_without_its_files_or_is_left_out(etm,
         f"<p>未保存</p>{lost}",
         "<p>B 的说说</p>",
     ]
+    uploads = [{key: file.input_file_content for key, file in files.items()} for *_, files in bot.sends]
+    assert [files for files in uploads if files] == [{"p0": b"p0.jpg", "p1": b"p1.jpg"}]  # all but the videos
     assert [post.error for post in QzonePost.select().order_by(QzonePost.time)] == [None, None, None, "Timed out", None]
 
 
@@ -466,10 +475,10 @@ def test_posts_wait_unchanged_until_an_outage_is_over(etm, tmp_path):
 
     for name in ("create_forum_topic", "pin_chat_message", "do_api_request", "send_chat_action"):
         setattr(bot, name, during_outage(getattr(bot, name)))
-    qq = FakeQQ({"": ([B3, row("o1", 10001, "昵称A", 1, "有视频", video=video)], "")})
-    mirror = Mirror(CHAT, 600, bot, qq, saved=tmp_path)
+    post = row("o1", 10001, "昵称A", 1, "有视频", video=video)
+    mirror = Mirror(CHAT, 600, bot, FakeQQ({"": ([B3, post], "")}), saved=tmp_path)
     assert not mirror.fetch_page()
-    (tmp_path / f"{QzonePost.get(QzonePost.time == 1).id}.mp4").write_bytes(b"saved")
+    saved(tmp_path, post, "v0.mp4").write_bytes(b"saved")
     run_send_loop(mirror)
 
     assert next(calls) > 24
@@ -564,7 +573,7 @@ def test_share_album_and_video_rows():
 def test_media_telegram_cannot_fetch_are_uploaded_or_left_out(etm, monkeypatch):
     monkeypatch.setattr(mirror_module, "download", lambda url: None if "/P1/" in url else b"picture")
     bot = FakeBot()
-    bot.refuse_urls = True
+    bot.refuse_urls = "https://"
     drain(Mirror(CHAT, 600, bot, FakeQQ({"": ([row("m1", 10001, "昵称A", 1, "两张图", 2)], "")})))
 
     intro, post = bot.sends
@@ -631,7 +640,7 @@ def test_messages_of_history_posts_sent_by_an_older_version_are_edited_once_afte
 
     monkeypatch.setattr(mirror_module, "START_DELAY", 0)
     answer_downloads(monkeypatch, {})
-    bot.refuse_urls = True  # and the picture of h2 can no longer be had
+    bot.refuse_urls = "https://"  # and the picture of h2 can no longer be had
     mirror.fetch_loop = mirror.send_loop = lambda: None
     mirror.run()
     del mirror.send_loop
@@ -685,14 +694,13 @@ def test_saved_videos_are_sent_and_put_into_messages_sent_without_them(etm, monk
     waiting = row("v2", 10001, "昵称A", 2, "两个视频", video=video, original=original)
     answer_downloads(monkeypatch, {})  # the links have expired
     bot = FakeBot()
-    bot.refuse_urls = True
+    bot.refuse_urls = "https://"
     mirror = Mirror(CHAT, 600, bot, FakeQQ({"": ([waiting, noted], "")}))
     mirror.saved = tmp_path
     assert not mirror.fetch_page()
-    ids = {post.time: post.id for post in QzonePost.select()}
-    QzonePost.update(message_id=7).where(QzonePost.id == ids[1]).execute()  # sent before, with a note for its video
-    for name, data in ((f"{ids[1]}", b"only"), (f"{ids[2]}-1", b"own"), (f"{ids[2]}-2", b"original")):
-        (tmp_path / f"{name}.mp4").write_bytes(data)
+    QzonePost.update(message_id=7).where(QzonePost.time == 1).execute()  # sent before, with a note for its video
+    for post, name, data in ((noted, "v0", b"only"), (waiting, "v0", b"own"), (waiting, "ov0", b"original")):
+        saved(tmp_path, post, f"{name}.mp4").write_bytes(data)
     drain(mirror)
     assert mirror.date_next() and not mirror.date_next()
 
@@ -704,6 +712,36 @@ def test_saved_videos_are_sent_and_put_into_messages_sent_without_them(etm, monk
     assert rich["html"] == (
         '<p><code>1970-01-01 08:00:01</code></p><p>一个视频</p><video src="tg://video?id=v0"></video>'
     )
+
+
+def test_saved_pictures_are_uploaded_or_sent_by_link_if_telegram_refuses_the_files(etm, monkeypatch, tmp_path):
+    original = {"cell_userinfo": {"user": {"uin": 10002, "nickname": "原作者"}}, "cell_pic": {"picdata": [picture(0)]}}
+    rows = [
+        row("i1", 10001, "昵称A", 1, "一张已保存", 2),
+        row("i2", 10001, "昵称A", 2, cell_left_thumb={"title": "标题", "picdata": picture(0)}, original=original),
+        row("i3", 10001, "昵称A", 3, "文件被拒", 2),
+        row("i4", 10001, "昵称A", 4, "文件和链接都被拒", 3),
+        row("i5", 10001, "昵称A", 5, "文件被拒，另一张要下载", 3),
+    ]
+    links = [picture(number)["photourl"]["1"]["url"] for number in range(3)]
+    answer_downloads(monkeypatch, {links[2]: ("image/jpeg", b"picture", 7)})
+    for post, names in zip(rows, ("p0", "c0 o0", "p0 p1", "p0 p1 p2", "p0 p1")):
+        for name in names.split():
+            data = b"refused" if post in rows[2:] and name == "p1" else b"picture"
+            saved(tmp_path, post, f"{name}.jpg").write_bytes(data)
+    bot = FakeBot()
+    bot.refuse_urls = "/P2/"
+    drain(Mirror(CHAT, 600, bot, FakeQQ({"": (rows[::-1], "")}), saved=tmp_path))
+
+    posts = [rich for *_, rich, _ in bot.sends[1:]]  # after the topic's first message
+    assert [[item["media"]["media"] for item in rich.get("media", [])] for rich in posts] == [
+        ["attach://p0", links[1]],
+        ["attach://c0", "attach://o0"],
+        links[:2],
+        [],
+        [*links[:2], "attach://p2"],
+    ]
+    assert "<p><i>[3 个图片或视频无法加载]</i></p>" in posts[3]["html"]
 
 
 def test_videos_among_the_pictures_are_sent_as_videos_or_else_as_their_still_pictures(etm, monkeypatch, tmp_path):
@@ -722,16 +760,18 @@ def test_videos_among_the_pictures_are_sent_as_videos_or_else_as_their_still_pic
     answer_downloads(monkeypatch, {"https://photovideo.photo.qq.com/6.f20.mp4": ("video/mp4", b"linked", 6)})
     monkeypatch.setattr(Mirror, "max_upload", 10, raising=False)
     bot = FakeBot()
+    bot.refuse_urls = "photovideo"
     mirror = Mirror(CHAT, 600, bot, FakeQQ({"": (rows[::-1], "")}), saved=tmp_path)
     assert not mirror.fetch_page()
-    ids = {post.time: post.id for post in QzonePost.select()}
-    for name, data in (
-        (f"{ids[1]}-1", b"one"),
-        (f"{ids[1]}-2", b"three"),
-        (f"{ids[2]}-1", b"large"),
-        (f"{ids[2]}-2", b"larger"),
+    for time, name, data in (
+        (1, "p0.mp4", b"one"),
+        (1, "p2.mp4", b"three"),
+        (2, "p0.mp4", b"large"),
+        (2, "p1.mp4", b"larger"),
+        (2, "p1.jpg", b"still"),
+        (4, "o0.jpg", b"still"),
     ):
-        (tmp_path / f"{name}.mp4").write_bytes(data)
+        saved(tmp_path, rows[time - 1], name).write_bytes(data)
     drain(mirror)
 
     def still(number):
@@ -740,12 +780,12 @@ def test_videos_among_the_pictures_are_sent_as_videos_or_else_as_their_still_pic
     posts = [(rich, files) for _, _, _, rich, files in bot.sends[1:]]  # after the topic's first message
     assert [[(item["media"]["type"], item["media"]["media"]) for item in rich["media"]] for rich, _ in posts] == [
         [("video", "attach://p0"), ("photo", still(2)), ("video", "attach://p2")],
-        [("photo", still(4)), ("photo", still(5))],  # the saved videos are too large together
+        [("photo", still(4)), ("photo", "attach://p1")],  # the saved videos are too large together
         [("video", "attach://o0")],  # not saved, but its link works
-        [("photo", still(7))],
+        [("photo", "attach://o0")],
     ]
     uploads = [{key: file.input_file_content for key, file in files.items()} for _, files in posts]
-    assert uploads == [{"p0": b"one", "p2": b"three"}, {}, {"o0": b"linked"}, {}]
+    assert uploads == [{"p0": b"one", "p2": b"three"}, {"p1": b"still"}, {"o0": b"linked"}, {"o0": b"still"}]
     assert [rich["html"].split("</p>", 1)[1] for rich, _ in posts[2:]] == [  # after the time
         '<blockquote>[视频]<cite>原作者</cite></blockquote><video src="tg://video?id=o0"></video>',
         '<blockquote>[图片]<cite>原作者</cite></blockquote><img src="tg://photo?id=o0"/>',
@@ -796,13 +836,12 @@ def test_a_saved_video_of_more_than_50_mb_is_sent_through_a_local_bot_api_server
     answer_downloads(monkeypatch, {})  # the link has expired
     video = {"videourl": "https://photovideo.photo.qq.com/v.f20.mp4"}
     bot = FakeBot()
-    bot.refuse_urls, bot._local_mode = True, local
-    mirror = Mirror(
-        CHAT, 600, bot, FakeQQ({"": ([row("v1", 10001, "昵称A", 1, "大视频", video=video)], "")}), saved=tmp_path
-    )
+    bot.refuse_urls, bot._local_mode = "https://", local
+    post = row("v1", 10001, "昵称A", 1, "大视频", video=video)
+    mirror = Mirror(CHAT, 600, bot, FakeQQ({"": ([post], "")}), saved=tmp_path)
     assert not mirror.fetch_page()
     size = 51 * 1024 * 1024
-    with (tmp_path / f"{QzonePost.get().id}.mp4").open("wb") as file:
+    with saved(tmp_path, post, "v0.mp4").open("wb") as file:
         file.truncate(size)
     drain(mirror)
 

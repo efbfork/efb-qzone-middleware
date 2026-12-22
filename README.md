@@ -28,14 +28,17 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
 - If Telegram cannot fetch a picture or video from QQ, the plugin downloads it and uploads it instead. A file that
   cannot be downloaded is left out, with a note in the message. If Telegram still refuses the message, it is sent as
   text only.
-- QQ's links to videos expire 6 hours after the feed is read. A video saved in the folder `media` next to
-  `config.yaml` is uploaded instead of using its link, for new messages and for edits. The file is named after the
-  post's `id` in `qzone_post`: `<id>.mp4`, or `<id>-1.mp4`, `<id>-2.mp4` and so on when there are several: first the
-  post's own video, then those among its pictures in the feed's order, then the same for the original it reposts. One
-  message can upload 2000 MB if ETM sends through a local Bot API server (its flag `local_tdlib_api`), else 50 MB. The
-  plugin does not save videos there itself, and what it downloads for a message it keeps in memory, up to 50 MB a file.
+- QQ's links to videos expire 6 hours after the feed is read. A picture or video saved in the folder `media` next to
+  `config.yaml` is uploaded instead of using its link, for new messages and for edits. The file is named
+  `<SHA-256 of the post's key, in hexadecimal>-<place>`, with the ending `.jpg` for a picture of any type and `.mp4` for
+  a video. The place is `v0` for the post's own video, `p0`, `p1` and so on for its pictures in the feed's order, `c0`
+  for the picture of a shared link, and `ov0`, `o0`, `o1` and so on for the same in the original it reposts. If Telegram
+  refuses the files, their links are tried once before the message is sent as text only: a GIF of more than 10 MB, for
+  example, is accepted only by its link. One message can upload 2000 MB if ETM sends through a local Bot API server (its
+  flag `local_tdlib_api`), else 50 MB. The plugin does not save files there itself, and what it downloads for a message
+  it keeps in memory, up to 50 MB a file.
 - A picture that holds a video is sent as that video, from the saved file or else downloaded from its link. If neither
-  works, its still picture is sent.
+  works, its still picture is sent, which can be saved under the same place.
 - A post that Telegram refuses, or whose topic or topic's first message it refuses, is left out with the reason in
   `error`, and the next post is sent. When a post fails in another way, for example because a large upload takes too
   long, it is tried again a minute later. The plugin first makes a small call to Telegram (the group shows the bot as

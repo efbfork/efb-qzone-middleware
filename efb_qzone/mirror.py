@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hashlib
 import json
 import logging
 import threading
@@ -101,7 +102,7 @@ def topic_name(nickname: str | None, uin: int) -> str:
 class Mirror:
     def __init__(self, chat: int, poll_interval: int, bot_manager=None, qq=None, saved: Path | None = None):
         self.chat, self.poll_interval = chat, poll_interval
-        self.saved = saved  # the folder of saved videos
+        self.saved = saved  # the folder of saved pictures and videos
         self._bot_manager, self._qq = bot_manager, qq
         self.stopped = threading.Event()
         self.sending = threading.Lock()  # held while a post is sent, until the result is saved
@@ -283,7 +284,7 @@ class Mirror:
         try:
             thread = self.topic(post.uin, row["userinfo"]["user"].get("nickname"))
             build = partial(render, row, self.qq.qq_face_map(), post.dated)
-            post.message_id = self.send_post(post.id, thread, build)
+            post.message_id = self.send_post(post, thread, build)
         except NetworkError as error:  # BadRequest, Telegram's refusal, is one of them
             if not isinstance(error, BadRequest) and not self.out_of_tries(post.id):
                 raise
@@ -293,14 +294,14 @@ class Mirror:
             post.save(only=[QzonePost.message_id, QzonePost.error, QzonePost.dated])
         return True
 
-    def send_post(self, post_id: int, thread_id: int, build) -> int:
+    def send_post(self, post: QzonePost, thread_id: int, build) -> int:
         """Send a post and return its message's id. After MAX_TRIES failed tries it goes without its saved videos, and
         after one more as text only."""
-        if self.tries[post_id] < MAX_TRIES:
-            return self.send_rich(thread_id, build, post_id=post_id)
+        if self.tries[post.id] < MAX_TRIES:
+            return self.send_rich(thread_id, build, post=post)
         media = frozenset(item.id for item in build()[1])
-        if self.tries[post_id] == MAX_TRIES:
-            return self.send_rich(thread_id, partial(build, stills=media))
+        if self.tries[post.id] == MAX_TRIES:
+            return self.send_rich(thread_id, partial(build, stills=media), post=post)
         return self._send(thread_id, build(dropped=media, plain=True)[0], [], {}, None)
 
     def out_of_tries(self, post_id: int) -> bool:
@@ -331,7 +332,7 @@ class Mirror:
             return False
         build = partial(render, json.loads(post.raw), self.qq.qq_face_map(), True)
         try:  # a timeout or network error goes up: the edit is tried again
-            self.send_rich(None, build, edit=post.message_id, post_id=post.id, whole=True)
+            self.send_rich(None, build, edit=post.message_id, post=post, whole=True)
             post.dated = True
         except (BadRequest, Unconfirmed) as error:
             log.warning("QQ Zone post %s: its message was not edited to show its time: %s", post.key, error)
@@ -433,41 +434,46 @@ class Mirror:
             return f"https://t.me/c/{chat[4:]}/{message.master_msg_id.split('.', 1)[1]}", name
         return None
 
-    def saved_videos(self, post_id: int | None, media: list[Media]) -> dict[str, bytes | Path]:
-        """The post's videos found in the folder of saved videos, by media id. The file of a post's only video is
-        ``<post id>.mp4``; those of several are ``<post id>-<n>.mp4``, in the order of ``media``, from 1."""
-        videos = [item for item in media if item.kind == "video"]
+    def saved_files(self, post: QzonePost | None, media: list[Media]) -> dict[str, bytes | Path]:
+        """The post's pictures and videos found in the folder of saved files, by media id. A file is named
+        ``<sha256 of the post's key>-<media id>``, with the ending .jpg for a picture of any type and .mp4 for a video.
+        """
         files = {}
-        for number, item in enumerate(videos if self.saved else [], 1):
-            path = self.saved / (f"{post_id}.mp4" if len(videos) == 1 else f"{post_id}-{number}.mp4")
+        for item in media if self.saved and post else []:
+            if item.kind == "video" and self.tries[post.id] >= MAX_TRIES:  # its upload may be what fails
+                continue
+            name = hashlib.sha256(post.key.encode()).hexdigest()
+            path = self.saved / f"{name}-{item.id}.{EXTENSIONS[item.kind]}"
             if path.exists() and 0 < path.stat().st_size <= self.max_upload:
                 files[item.id] = path
         return files
 
     def send_rich(
-        self, thread_id: int | None, build, edit: int | None = None, post_id: int | None = None, whole: bool = False
+        self, thread_id: int | None, build, edit: int | None = None, post: QzonePost | None = None, whole: bool = False
     ) -> int:
         """Send ``build()`` as a rich message, or put it in place of the message ``edit``, and return its id.
 
-        Saved videos of the post ``post_id`` are uploaded. Videos from among its pictures are downloaded if they are
+        Saved pictures and videos of ``post`` are uploaded. Videos from among its pictures are downloaded if they are
         not saved, or else replaced by their still pictures. Telegram fetches the other media from their URLs. If it
-        cannot, they are downloaded and uploaded, leaving out those that cannot be downloaded; if Telegram still
-        refuses, the message goes without media or custom emoji. With ``whole``, nothing is left out, and Telegram
-        gets no URLs but the files confirmed here: ``Unconfirmed`` or Telegram's refusal is raised instead.
+        cannot, they are downloaded and uploaded, leaving out those that cannot be downloaded. If Telegram still
+        refuses, it gets the URLs of the saved files too, and then the message goes without media or custom emoji.
+        With ``whole``, nothing is left out, and Telegram gets no URLs but the files confirmed here: ``Unconfirmed`` or
+        Telegram's refusal is raised instead.
         """
         html, media = build()
-        files = self.saved_videos(post_id, media)
+        files = self.saved_files(post, media)
         stills = set()
         for item in media:
             if item.still and item.id not in files:  # Telegram gets no link: for a dead one it refuses the message
                 try:
                     files[item.id] = confirmed(item)
                 except Unconfirmed as error:
-                    log.info("QQ Zone post %s: a video is sent as its still picture: %s", post_id, error)
+                    log.info("QQ Zone post %s: a video is sent as its still picture: %s", post and post.id, error)
                     stills.add(item.id)
         if stills:
             build = partial(build, stills=frozenset(stills))
             html, media = build()
+            files |= self.saved_files(post, media)
         if whole:
             files |= {item.id: confirmed(item) for item in media if item.id not in files}
         try:
@@ -487,8 +493,14 @@ class Mirror:
                 if edit and "not modified" in str(error):
                     return edit
                 refused = error
+        downloaded = {key: file for key, file in files.items() if not isinstance(file, Path)}
+        if len(downloaded) < len(files):  # Telegram takes some files only by URL, e.g. a GIF of more than 10 MB
+            try:
+                return self._send(thread_id, html, [item for item in media if item.id in files], downloaded, edit)
+            except BadRequest as error:
+                refused = error
         if any(item.still for item in media):  # their files may be at fault, e.g. too large together
-            return self.send_rich(thread_id, partial(build, stills=frozenset(item.id for item in media)), edit)
+            return self.send_rich(thread_id, partial(build, stills=frozenset(item.id for item in media)), edit, post)
         plain, _ = build(dropped=frozenset(item.id for item in media), plain=True)
         if not media and plain == html:
             raise refused
