@@ -42,6 +42,11 @@ def picture(number: int) -> dict:
     return {"photourl": {size: {"url": f"{url}&s={size}"} for size in ("0", "1", "11", "14")}, "type": 1}
 
 
+def clip(number: int) -> dict:
+    """A picture that holds a video."""
+    return picture(number) | {"videodata": {"videourl": f"https://photovideo.photo.qq.com/{number}.f20.mp4"}}
+
+
 def row(cell: str, uin: int, nick: str, time: int, text: str | None = None, pictures: int = 0, **extra) -> dict:
     post = {
         "comm": {"appid": 311, "subid": 0, "time": time, "ugckey": f"{uin}_311_{cell}_", "feedskey": f"311_0_{cell}"},
@@ -532,3 +537,49 @@ def test_saved_videos_are_sent_and_put_into_messages_sent_without_them(etm, monk
     assert rich["html"] == (
         '<p><code>1970-01-01 08:00:01</code></p><p>一个视频</p><video src="tg://video?id=v0"></video>'
     )
+
+
+def test_videos_among_the_pictures_are_sent_as_videos_or_else_as_their_still_pictures(etm, monkeypatch, tmp_path):
+    def quoted(number):
+        return {
+            "cell_userinfo": {"user": {"uin": 10002, "nickname": "原作者"}},
+            "cell_pic": {"picdata": [clip(number)]},
+        }
+
+    rows = [
+        row("s1", 10001, "昵称A", 1, "已保存", pic={"picdata": [clip(1), picture(2), clip(3)]}),
+        row("s2", 10001, "昵称A", 2, "太大", pic={"picdata": [clip(4), clip(5)]}),
+        row("s3", 10001, "昵称A", 3, original=quoted(6)),
+        row("s4", 10001, "昵称A", 4, original=quoted(7)),
+    ]
+    answer_downloads(monkeypatch, {"https://photovideo.photo.qq.com/6.f20.mp4": ("video/mp4", b"linked", 6)})
+    monkeypatch.setattr(mirror_module, "MAX_MEDIA", 10)
+    bot = FakeBot()
+    mirror = Mirror(CHAT, 600, bot, FakeQQ({"": (rows[::-1], "")}), saved=tmp_path)
+    assert not mirror.fetch_page()
+    ids = {post.time: post.id for post in QzonePost.select()}
+    for name, data in (
+        (f"{ids[1]}-1", b"one"),
+        (f"{ids[1]}-2", b"three"),
+        (f"{ids[2]}-1", b"large"),
+        (f"{ids[2]}-2", b"larger"),
+    ):
+        (tmp_path / f"{name}.mp4").write_bytes(data)
+    drain(mirror)
+
+    def still(number):
+        return picture(number)["photourl"]["1"]["url"]
+
+    posts = [(rich, files) for _, _, _, rich, files in bot.sends[1:]]  # after the topic's first message
+    assert [[(item["media"]["type"], item["media"]["media"]) for item in rich["media"]] for rich, _ in posts] == [
+        [("video", "attach://p0"), ("photo", still(2)), ("video", "attach://p2")],
+        [("photo", still(4)), ("photo", still(5))],  # the saved videos are too large together
+        [("video", "attach://o0")],  # not saved, but its link works
+        [("photo", still(7))],
+    ]
+    uploads = [{key: file.input_file_content for key, file in files.items()} for _, files in posts]
+    assert uploads == [{"p0": b"one", "p2": b"three"}, {}, {"o0": b"linked"}, {}]
+    assert [rich["html"].split("</p>", 1)[1] for rich, _ in posts[2:]] == [  # after the time
+        '<blockquote>[视频]<cite>原作者</cite></blockquote><video src="tg://video?id=o0"></video>',
+        '<blockquote>[图片]<cite>原作者</cite></blockquote><img src="tg://photo?id=o0"/>',
+    ]

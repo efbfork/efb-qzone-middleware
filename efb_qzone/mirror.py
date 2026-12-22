@@ -41,7 +41,7 @@ MIME_TYPES = {"photo": "image/", "video": "video/"}
 
 
 class Unconfirmed(Exception):
-    """QQ may no longer give the picture or video that a sent message shows."""
+    """QQ may no longer give the picture or video from the feed."""
 
 
 def fetch(url: str) -> tuple[bytes, str]:
@@ -389,13 +389,25 @@ class Mirror:
     ) -> int:
         """Send ``build()`` as a rich message, or put it in place of the message ``edit``, and return its id.
 
-        Saved videos of the post ``post_id`` are uploaded. Telegram fetches the other media from their URLs. If it
+        Saved videos of the post ``post_id`` are uploaded. Videos from among its pictures are downloaded if they are
+        not saved, or else replaced by their still pictures. Telegram fetches the other media from their URLs. If it
         cannot, they are downloaded and uploaded, leaving out those that cannot be downloaded; if Telegram still
         refuses, the message goes without media or custom emoji. With ``whole``, nothing is left out, and Telegram
         gets no URLs but the files confirmed here: ``Unconfirmed`` or Telegram's refusal is raised instead.
         """
         html, media = build()
         files = self.saved_videos(post_id, media)
+        stills = set()
+        for item in media:
+            if item.still and item.id not in files:  # Telegram gets no link: for a dead one it refuses the message
+                try:
+                    files[item.id] = confirmed(item)
+                except Unconfirmed as error:
+                    log.info("QQ Zone post %s: a video is sent as its still picture: %s", post_id, error)
+                    stills.add(item.id)
+        if stills:
+            build = partial(build, stills=frozenset(stills))
+            html, media = build()
         if whole:
             files |= {item.id: confirmed(item) for item in media if item.id not in files}
         try:
@@ -415,6 +427,8 @@ class Mirror:
                 if edit and "not modified" in str(error):
                     return edit
                 refused = error
+        if any(item.still for item in media):  # their files may be at fault, e.g. too large together
+            return self.send_rich(thread_id, partial(build, stills=frozenset(item.id for item in media)), edit)
         plain, _ = build(dropped=frozenset(item.id for item in media), plain=True)
         if not media and plain == html:
             raise refused
