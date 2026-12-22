@@ -1,7 +1,7 @@
 """EFB middleware that mirrors the QQ Zone friend feed into a Telegram forum group, one topic per poster.
 
 It runs inside the EFB process next to EFB Telegram Master (ETM) and the QQ plugin: it reads the feed through the QQ
-client's ``get_qzone_feeds`` action, keeps every row in ETM's database, and posts through ETM's main bot.
+client's ``get_qzone_feeds`` action, keeps every row in ETM's database, and posts through ETM's bots.
 """
 
 from __future__ import annotations

@@ -30,7 +30,7 @@ from ehforwarderbot import coordinator
 from peewee import fn
 from PIL import Image
 from telegram import InputFile
-from telegram.error import BadRequest, NetworkError, RetryAfter
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter
 
 from .models import QzoneAuthor, QzoneFetch, QzonePost, create_tables
 from .render import Media, render, render_intro
@@ -41,11 +41,12 @@ QQ_CHANNEL = "milkice.qq"
 START_DELAY = 60  # let ETM and the QQ client finish starting
 PAGE_DELAY = 10  # seconds between the pages of one pass; the feed is read with the user's own QQ login
 SEND_INTERVAL = 4  # seconds between messages; Telegram allows about 20 a minute in one group
+AHEAD = 100  # a bot sends only posts from among this many oldest ones, so that the bots stay close in time
 LATE = 3600  # seconds; a post sent later than this after it was posted starts with its time
 IDLE_DELAY = 30
 ERROR_DELAY = 60
 FEED_TIMEOUT = 90
-STOP_WAIT = 300  # seconds; EFB's stop waits at most this long for the call to Telegram under way
+STOP_WAIT = 300  # seconds; EFB's stop waits at most this long for the calls to Telegram under way
 MAX_REFUSALS = 5  # refused or failed reads of one saved page in a row before it is given up
 MAX_TRIES = 3  # tries that fail while Telegram answers other calls; then a post goes without its saved videos
 MAX_DOWNLOAD = 50 * 1024 * 1024  # bytes; larger pictures or videos are not downloaded, as they are kept in memory
@@ -137,21 +138,37 @@ def topic_name(nickname: str | None, uin: int) -> str:
     return name if len(name) <= TOPIC_NAME_LIMIT else name[: TOPIC_NAME_LIMIT - 1] + "…"
 
 
+class Bot:
+    """One of the bots that send, one post at a time each."""
+
+    def __init__(self, bot_id: int, api, auxiliary=None):
+        self.id, self.api = bot_id, api
+        self.auxiliary = auxiliary  # ETM's record of an auxiliary bot; None for the main bot
+        self.sending = threading.Lock()  # held while a post is sent, until the result is saved
+        self.uin: int | None = None  # the poster of the post under way
+        self.copies = ExitStack()  # the open copies of saved files, closed after each send
+        self.pacing = threading.Lock()  # the other bots' threads call the main bot too, for topics
+        self.last_send = 0.0
+
+    def usable(self, chat: int) -> bool | None:
+        """Whether the bot can send in the group; None while ETM is still asking Telegram."""
+        if self.auxiliary is None:
+            return True
+        return not self.auxiliary.disabled and self.auxiliary.check_membership_tri(chat)
+
+
 class Mirror:
     def __init__(self, chat: int, poll_interval: int, bot_manager=None, qq=None, saved: Saved | None = None):
         self.chat, self.poll_interval = chat, poll_interval
         self.saved = saved
-        self.copies = ExitStack()  # the open copies of saved files, closed after each send
-        self._bot_manager, self._qq = bot_manager, qq
+        self.bot_manager, self._qq = bot_manager or coordinator.master.bot_manager, qq
+        self.main = Bot(self.bot_manager.me.id, self.bot_manager._bot)
+        pool = self.bot_manager.bot_pool
+        self.bots = [self.main, *(Bot(each.bot_id, each.bot, each) for each in (pool.bots if pool else []))]
+        self.choosing = threading.Lock()  # held while a bot picks its next post
         self.stopped = threading.Event()
-        self.sending = threading.Lock()  # held while a post is sent, until the result is saved
-        self.last_send = 0.0
         self.refusals = 0
         self.tries = Counter()  # failed tries by post id, without those during an outage
-
-    @property
-    def bot_manager(self):
-        return self._bot_manager or coordinator.master.bot_manager
 
     @property
     def qq(self):
@@ -173,15 +190,18 @@ class Mirror:
         except Exception:
             log.exception("QQ Zone mirror could not prepare its tables; staying idle")
             return
-        threading.Thread(target=self.send_loop, name="qzone mirror send", daemon=True).start()
+        for bot in self.bots:
+            threading.Thread(target=self.send_loop, args=(bot,), name=f"qzone mirror {bot.id}", daemon=True).start()
         self.fetch_loop()
 
     def stop(self) -> None:
-        """Let no more calls to Telegram start, and wait until the one under way is answered and its result saved."""
+        """Let no more calls to Telegram start, and wait until those under way are answered and their results saved."""
         if not self.stopped.is_set():
             self.stopped.set()
-            if not self.sending.acquire(timeout=STOP_WAIT):
-                log.warning("QQ Zone mirror stops without Telegram's answer; the post under way may be sent again")
+            end = time.monotonic() + STOP_WAIT
+            for bot in self.bots:
+                if not bot.sending.acquire(timeout=max(0.0, end - time.monotonic())):
+                    log.warning("QQ Zone mirror stops without Telegram's answer; the post under way may be sent again")
 
     # Reading the feed
 
@@ -286,11 +306,11 @@ class Mirror:
 
     # Posting
 
-    def send_loop(self) -> None:
+    def send_loop(self, bot: Bot) -> None:
         while True:
             try:
-                with self.sending:
-                    delay = 0 if self.send_next() or self.date_next() else IDLE_DELAY
+                with bot.sending:
+                    delay = 0 if self.send_next(bot) or (bot is self.main and self.date_next()) else IDLE_DELAY
             except Stopped:
                 return
             except RetryAfter as error:
@@ -299,34 +319,69 @@ class Mirror:
             except Exception:  # no connection, topic not created: try the same post again later
                 log.warning("QQ Zone post could not be sent; trying again later", exc_info=True)
                 delay = ERROR_DELAY
+            finally:
+                bot.uin = None
             if self.stopped.wait(delay):
                 return
 
-    def send_next(self) -> bool:
-        """Send the oldest post not yet sent; False when there is none.
+    def choose(self, bot: Bot) -> QzonePost | None:
+        """The oldest post for this bot among the AHEAD oldest ones not yet sent; None when there is none.
+
+        A poster keeps their bot. One without a bot gets the one whose posters have the fewest posts. While a bot is
+        gone, the main bot sends for its posters; while it is not known whether it is gone, their posts wait. Nobody
+        picks a post of a poster who has one under way with another bot: their posts go out one by one, in order.
 
         Nothing is sent before the first full read of the feed ends, nor while a later read is under way: a read
         stores the newest page first, and the older posts of its later pages must go out before those of the first.
         """
         idle = QzoneFetch.select().where(QzoneFetch.id == 1, QzoneFetch.backfilled, QzoneFetch.cursor.is_null())
-        with connection_scope(database):
-            post = (  # one query, so that the read cannot store a page between the check and the pick
-                QzonePost.select()
+        with self.choosing, connection_scope(database):
+            busy = {other.uin for other in self.bots if other is not bot}  # first: the query may see their posts unsent
+            waiting = list(  # one query, so that the read cannot store a page between the check and the pick
+                QzonePost.select(QzonePost.id, QzonePost.uin)
                 .where(QzonePost.message_id.is_null(), QzonePost.error.is_null(), fn.EXISTS(idle))
                 .order_by(QzonePost.time, QzonePost.id.desc())  # a page lists newest first
-                .first()
+                .limit(AHEAD)
             )
+            usable = {each.id: each.usable(self.chat) for each in self.bots}
+            owners = dict(QzoneAuthor.select(QzoneAuthor.uin, QzoneAuthor.bot_id).tuples())
+            for post in waiting:
+                owner = owners.get(post.uin)
+                if owner is None:
+                    if None in usable.values():
+                        continue
+                    owner = owners[post.uin] = self.least_used([bot_id for bot_id in usable if usable[bot_id]], owners)
+                    QzoneAuthor.update(bot_id=owner).where(QzoneAuthor.uin == post.uin).execute()
+                if usable.get(owner, False) is False:  # disabled, not in the group, or no longer in ETM's configuration
+                    owner = self.main.id
+                if owner == bot.id and usable[owner] and post.uin not in busy:
+                    bot.uin = post.uin
+                    return QzonePost.get_by_id(post.id)
+        return None
+
+    @staticmethod
+    def least_used(bot_ids: list[int], owners: dict[int, int | None]) -> int:
+        """The bot whose posters have the fewest posts in the table."""
+        posts = QzonePost.select(QzonePost.uin, fn.COUNT(QzonePost.id)).group_by(QzonePost.uin).tuples()
+        load = Counter()
+        for uin, count in posts:
+            load[owners.get(uin)] += count
+        return min(bot_ids, key=lambda bot_id: load[bot_id])
+
+    def send_next(self, bot: Bot) -> bool:
+        """Send the next post for this bot; False when there is none."""
+        post = self.choose(bot)
         if post is None:
             return False
         post.dated = time.time() - post.time > LATE
         row = json.loads(post.raw)
         try:
-            thread = self.topic(post.uin, row["userinfo"]["user"].get("nickname"))
+            thread = self.topic(post.uin, row["userinfo"]["user"].get("nickname"), bot)
             build = partial(render, row, self.qq.qq_face_map(), post.dated)
-            with self.copies:
-                post.message_id = self.send_post(post, thread, build)
+            with bot.copies:
+                post.message_id = self.send_post(bot, post, thread, build)
         except NetworkError as error:  # BadRequest, Telegram's refusal, is one of them
-            if not isinstance(error, BadRequest) and not self.out_of_tries(post.id):
+            if not isinstance(error, BadRequest) and not self.out_of_tries(bot, post.id):
                 raise
             log.warning("QQ Zone post %s cannot be sent, going on without it: %s", post.key, error)
             post.error = str(error)
@@ -335,32 +390,32 @@ class Mirror:
         del self.tries[post.id]  # so that the post has all its tries again if its row is reset
         return True
 
-    def send_post(self, post: QzonePost, thread_id: int, build) -> int:
+    def send_post(self, bot: Bot, post: QzonePost, thread_id: int, build) -> int:
         """Send a post and return its message's id. After MAX_TRIES failed tries it goes without its saved videos, and
         after one more as text only."""
         tries = self.tries[post.id]
         if tries < MAX_TRIES:
-            return self.send_rich(thread_id, build, post=post)
+            return self.send_rich(bot, thread_id, build, post=post)
         media = frozenset(item.id for item in build()[1])
         if tries == MAX_TRIES:
             log.warning("QQ Zone post %s: trying without its saved videos after %d failed tries", post.id, tries)
-            return self.send_rich(thread_id, partial(build, stills=media), post=post)
+            return self.send_rich(bot, thread_id, partial(build, stills=media), post=post)
         log.warning("QQ Zone post %s is sent without media or custom emoji after %d failed tries", post.id, tries)
-        return self._send(thread_id, build(dropped=media, plain=True)[0], [], {}, None)
+        return self._send(bot, thread_id, build(dropped=media, plain=True)[0], [], {}, None)
 
-    def out_of_tries(self, post_id: int) -> bool:
+    def out_of_tries(self, bot: Bot, post_id: int) -> bool:
         """Count a try of the post that failed without a refusal; True after the one as text only. In an outage the
         call made here fails too: its error goes up, the try is not counted and the post waits. The call is one that a
         local Bot API server passes on to Telegram (it answers getMe, for example, by itself)."""
-        self.pace()
-        self.bot_manager._bot.send_chat_action(chat_id=self.chat, action="typing")
+        self.pace(bot)
+        bot.api.send_chat_action(chat_id=self.chat, action="typing")
         self.tries[post_id] += 1
         return self.tries[post_id] > MAX_TRIES + 1
 
     def date_next(self) -> bool:
         """Edit the oldest message of a post from the feed's history sent by a version that did not start it with the
-        post's time, so that it does; False when there is none. Called only when no post can be sent: none is left, or
-        a read is under way and the posts wait for its end.
+        post's time, so that it does; False when there is none. That version sent with the main bot, so the main bot
+        edits them, when there is no post for it to send: none is left, or a read is under way and the posts wait.
 
         The edit sends the whole message again. If a picture or video is not confirmed to be the same still, or if
         Telegram refuses the edit, the message stays as it is and ``error`` says why.
@@ -376,8 +431,8 @@ class Mirror:
             return False
         build = partial(render, json.loads(post.raw), self.qq.qq_face_map(), True)
         try:  # a timeout or network error goes up: the edit is tried again
-            with self.copies:
-                self.send_rich(None, build, edit=post.message_id, post=post, whole=True)
+            with self.main.copies:
+                self.send_rich(self.main, None, build, edit=post.message_id, post=post, whole=True)
             post.dated = True
         except (BadRequest, Unconfirmed) as error:
             log.warning("QQ Zone post %s: its message was not edited to show its time: %s", post.key, error)
@@ -386,23 +441,24 @@ class Mirror:
             post.save(only=[QzonePost.dated, QzonePost.error])
         return True
 
-    def topic(self, uin: int, nickname: str | None) -> int:
-        """The poster's topic: created with a pinned first message on their first post. When they rename, the topic
-        and that message take the new name. The name is their QQ number if Telegram refuses the nickname."""
+    def topic(self, uin: int, nickname: str | None, bot: Bot) -> int:
+        """The poster's topic: created with a pinned first message on their first post, which ``bot`` sends. When they
+        rename, the topic and that message take the new name. The name is their QQ number if Telegram refuses the
+        nickname. All this is done by the main bot, which has the rights for it."""
         name = topic_name(nickname, uin)
         with connection_scope(database):
             author = QzoneAuthor.get_or_none(QzoneAuthor.uin == uin)
         if author is None:
-            author = self.create_topic(uin, name)
+            author = self.create_topic(uin, name, bot)
         elif name not in (author.name, author.refused):
             self.rename(author, name)
         if author.intro_id is None:
             build = partial(render_intro, uin, author.name, self.chat_link(uin))
-            author.intro_id = self.send_rich(author.thread_id, build)
+            author.intro_id = self.send_rich(self.main, author.thread_id, build)
             with connection_scope(database):
                 author.save()
         if not author.pinned:  # a timeout or network error goes up: the post waits and the pin is tried again
-            self.pace()
+            self.pace(self.main)
             try:
                 self.bot_manager.pin_chat_message(
                     chat_id=self.chat, message_id=author.intro_id, disable_notification=True
@@ -414,24 +470,26 @@ class Mirror:
                 author.save()
         return author.thread_id
 
-    def create_topic(self, uin: int, name: str, refused: str | None = None) -> QzoneAuthor:
+    def create_topic(self, uin: int, name: str, bot: Bot, refused: str | None = None) -> QzoneAuthor:
         """Create the poster's topic, named by their QQ number if Telegram refuses ``name``."""
-        self.pace()
+        self.pace(self.main)
         try:
             topic = self.bot_manager.create_forum_topic(chat_id=self.chat, name=name)
         except BadRequest as error:
             if name == str(uin):
                 raise
             log.warning("QQ Zone topic for %s could not have their nickname as its name: %s", uin, error)
-            return self.create_topic(uin, str(uin), refused=name)
+            return self.create_topic(uin, str(uin), bot, refused=name)
         with connection_scope(database):
-            return QzoneAuthor.create(uin=uin, name=name, refused=refused, thread_id=topic.message_thread_id)
+            return QzoneAuthor.create(
+                uin=uin, name=name, refused=refused, thread_id=topic.message_thread_id, bot_id=bot.id
+            )
 
     def rename(self, author: QzoneAuthor, name: str, refused: str | None = None) -> None:
         """Rename the poster's topic, to their QQ number if Telegram refuses ``name``, and edit its first message to
         show the new name."""
         try:
-            self.pace()
+            self.pace(self.main)
             self.bot_manager.edit_forum_topic(chat_id=self.chat, message_thread_id=author.thread_id, name=name)
         except BadRequest as error:  # a timeout or network error goes up: the post waits and the rename is tried again
             if "Topic_not_modified" not in str(error):
@@ -442,7 +500,7 @@ class Mirror:
         if author.intro_id is not None:  # a timeout or network error goes up: the post waits and this is tried again
             build = partial(render_intro, author.uin, name, self.chat_link(author.uin))
             try:
-                self.send_rich(author.thread_id, build, edit=author.intro_id)
+                self.send_rich(self.main, author.thread_id, build, edit=author.intro_id)
             except BadRequest as error:  # Telegram will not edit it, e.g. it was deleted: only the topic is renamed
                 log.warning("QQ Zone topic %s: its first message could not be edited: %s", author.thread_id, error)
         with connection_scope(database):
@@ -479,7 +537,7 @@ class Mirror:
             return f"https://t.me/c/{chat[4:]}/{message.master_msg_id.split('.', 1)[1]}", name
         return None
 
-    def saved_files(self, post: QzonePost | None, media: list[Media]) -> dict[str, bytes | BinaryIO]:
+    def saved_files(self, bot: Bot, post: QzonePost | None, media: list[Media]) -> dict[str, bytes | BinaryIO]:
         """Copies of the post's saved pictures and videos, by media id. A file is named ``<sha256 of the post's
         key>-<media id>``, with the ending .jpg for a picture of any type and .mp4 for a video, and lies in a folder
         named by the first two characters. If the server does not answer, the error goes up: the post waits, and as it
@@ -492,13 +550,13 @@ class Mirror:
             if answer := self.saved.open(f"{name}-{item.id}.{EXTENSIONS[item.kind]}"):
                 with answer:
                     if (answer.length or 0) <= self.max_upload:
-                        files[item.id] = self.copy(answer)
+                        files[item.id] = self.copy(bot, answer)
         return files
 
-    def copy(self, answer: HTTPResponse) -> BinaryIO:
+    def copy(self, bot: Bot, answer: HTTPResponse) -> BinaryIO:
         """A copy of the file in the server's answer. It has no name on the disk, so that nothing is left of it once it
         is closed or the process is killed."""
-        file = self.copies.enter_context(TemporaryFile())  # noqa: SIM115 - closed with self.copies
+        file = bot.copies.enter_context(TemporaryFile())  # noqa: SIM115 - closed with bot.copies
         while data := answer.read(1024 * 1024):
             if self.stopped.is_set():
                 raise Stopped
@@ -509,7 +567,13 @@ class Mirror:
         return file
 
     def send_rich(
-        self, thread_id: int | None, build, edit: int | None = None, post: QzonePost | None = None, whole: bool = False
+        self,
+        bot: Bot,
+        thread_id: int | None,
+        build,
+        edit: int | None = None,
+        post: QzonePost | None = None,
+        whole: bool = False,
     ) -> int:
         """Send ``build()`` as a rich message, or put it in place of the message ``edit``, and return its id.
 
@@ -522,7 +586,7 @@ class Mirror:
         """
         name = f"post {post.id}" if post else f"first message of topic {thread_id}"
         html, media = build()
-        files = self.saved_files(post, media)
+        files = self.saved_files(bot, post, media)
         stills = set()
         for item in media:
             if item.still and item.id not in files:  # Telegram gets no link: for a dead one it refuses the message
@@ -534,11 +598,11 @@ class Mirror:
         if stills:
             build = partial(build, stills=frozenset(stills))
             html, media = build()
-            files |= self.saved_files(post, [item for item in media if item.id in stills])
+            files |= self.saved_files(bot, post, [item for item in media if item.id in stills])
         if whole:
             files |= {item.id: confirmed(item) for item in media if item.id not in files}
         try:
-            return self._send(thread_id, html, media, files, edit)
+            return self._send(bot, thread_id, html, media, files, edit)
         except BadRequest as error:
             if edit and "not modified" in str(error):  # the same edit went through before, e.g. before a timeout
                 return edit
@@ -552,7 +616,7 @@ class Mirror:
                 log.warning("QQ Zone %s is sent without %d of its %d media files", name, len(dropped), len(media))
             html, _ = build(dropped=dropped)
             try:
-                return self._send(thread_id, html, [item for item in media if item.id in files], files, edit)
+                return self._send(bot, thread_id, html, [item for item in media if item.id in files], files, edit)
             except BadRequest as error:
                 if edit and "not modified" in str(error):
                     return edit
@@ -560,23 +624,30 @@ class Mirror:
         downloaded = {key: file for key, file in files.items() if isinstance(file, bytes)}
         if len(downloaded) < len(files):  # Telegram takes some files only by URL, e.g. a GIF of more than 10 MB
             try:
-                return self._send(thread_id, html, [item for item in media if item.id in files], downloaded, edit)
+                return self._send(bot, thread_id, html, [item for item in media if item.id in files], downloaded, edit)
             except BadRequest as error:
                 refused = error
         if any(item.still for item in media):  # their files may be at fault, e.g. too large together
             log.warning("QQ Zone %s: its videos are sent as their still pictures after: %s", name, refused)
-            return self.send_rich(thread_id, partial(build, stills=frozenset(item.id for item in media)), edit, post)
+            stills = frozenset(item.id for item in media)
+            return self.send_rich(bot, thread_id, partial(build, stills=stills), edit, post)
         plain, _ = build(dropped=frozenset(item.id for item in media), plain=True)
         if not media and plain == html:
             raise refused
         log.warning("QQ Zone %s is sent without media or custom emoji after: %s", name, refused)
-        return self._send(thread_id, plain, [], {}, edit)
+        return self._send(bot, thread_id, plain, [], {}, edit)
 
     def _send(
-        self, thread_id: int | None, html: str, media: list[Media], files: dict[str, bytes | BinaryIO], edit: int | None
+        self,
+        bot: Bot,
+        thread_id: int | None,
+        html: str,
+        media: list[Media],
+        files: dict[str, bytes | BinaryIO],
+        edit: int | None,
     ) -> int:
-        """One sendRichMessage call, or editMessageText for ``edit``. ETM queues no such call, so the main bot makes
-        it directly, paced here. Media with a file in ``files`` are uploaded, the others go as URLs."""
+        """One sendRichMessage call, or editMessageText for ``edit``. ETM queues no such call, so the bot makes it
+        directly, paced here. Media with a file in ``files`` are uploaded, the others go as URLs."""
         size = sum(len(file) if isinstance(file, bytes) else os.fstat(file.fileno()).st_size for file in files.values())
         if size > self.max_upload:  # Telegram's answer would look like a network error
             raise BadRequest("Files too large to upload")
@@ -593,17 +664,23 @@ class Mirror:
                 rich["media"].append({"id": item.id, "media": {"type": item.kind, "media": source}})
         where = {"message_id": edit} if edit else {"message_thread_id": thread_id}
         timeout = self.bot_manager.file_transfer_timeout(120, size)
-        self.pace()
-        message = self.bot_manager._bot.do_api_request(
-            "editMessageText" if edit else "sendRichMessage",
-            api_kwargs={"chat_id": self.chat, **where, "rich_message": rich, **uploads},
-            read_timeout=timeout,
-            write_timeout=timeout,
-        )
+        self.pace(bot)
+        try:
+            message = bot.api.do_api_request(
+                "editMessageText" if edit else "sendRichMessage",
+                api_kwargs={"chat_id": self.chat, **where, "rich_message": rich, **uploads},
+                read_timeout=timeout,
+                write_timeout=timeout,
+            )
+        except Forbidden:  # no longer in the group: ETM asks Telegram again 5 minutes after it was told so
+            if bot.auxiliary:
+                bot.auxiliary.update_membership(self.chat, False)
+            raise
         return message["message_id"]
 
-    def pace(self) -> None:
-        """Space this plugin's calls into the group SEND_INTERVAL apart, and let none start once EFB is stopping."""
-        if self.stopped.wait(max(0.0, self.last_send + SEND_INTERVAL - time.monotonic())):
-            raise Stopped
-        self.last_send = time.monotonic()
+    def pace(self, bot: Bot) -> None:
+        """Space a bot's calls into the group SEND_INTERVAL apart, and let none start once EFB is stopping."""
+        with bot.pacing:
+            if self.stopped.wait(max(0.0, bot.last_send + SEND_INTERVAL - time.monotonic())):
+                raise Stopped
+            bot.last_send = time.monotonic()

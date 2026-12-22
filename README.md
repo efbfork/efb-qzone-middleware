@@ -13,14 +13,20 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   reposts shown as a quote with the original poster's name, followed by the original's pictures or video. A post with
   more pictures than the 9 the feed carries says so and links to the post in QQ Zone, or to the album if it is an
   album upload. For some originals QQ gives only a notice that they cannot be viewed; the quote then says that QQ did
-  not provide the content and links to the original. Messages are sent 4 seconds apart.
+  not provide the content and links to the original.
+- Posts go out through ETM's main bot and all its auxiliary bots that are enabled and in the group, side by side. Each
+  bot starts its messages 4 seconds apart. Each poster keeps one bot, so that their posts stay in order: at their next
+  post they get the bot whose posters have the fewest posts. A bot sends its posters' oldest post among the 100 oldest
+  that wait, so the topics stay close to each other in time. When a bot is disabled or no longer in the group, the main
+  bot sends for its posters until it is back. While ETM is still asking Telegram whether a bot is in the group, the
+  posts of its posters wait. Topics, their first messages, pins and edits are left to the main bot.
 - A post sent more than an hour after it was posted starts with its time in Beijing time (`YYYY-MM-DD HH:MM:SS`,
   monospace). Messages of the first full read's posts sent by a version without this line are edited to add it, one
-  every 4 seconds while no post can be sent, because none is left or because a read is under way. For an edit the
-  plugin downloads the pictures and videos, checks them and uploads them, so that Telegram never fetches something
-  else in their place. The message is left as it is when QQ does not give one of them, answers with another type of
-  file, or gives a picture of another size than the feed says (compared only for signed `m.qpic.cn` links, where the
-  feed's size is exact).
+  every 4 seconds while the main bot has no post to send, because none is left for it or because a read is under way.
+  For an edit the plugin downloads the pictures and videos, checks them and uploads them, so that Telegram never
+  fetches something else in their place. The message is left as it is when QQ does not give one of them, answers with
+  another type of file, or gives a picture of another size than the feed says (compared only for signed `m.qpic.cn`
+  links, where the feed's size is exact).
 - Each poster gets a topic, created with their first post. Its name is their nickname, or their QQ number if Telegram
   refuses the nickname (for example one of invisible characters). The topic's first message is pinned. It shows their
   avatar, nickname, QQ number and a link to the bridged chat with them (for a linked group without topics, to their
@@ -52,8 +58,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   typing). If that fails as well, there is an outage: the post waits for its end, however long it takes. If it works,
   the try counts: after 3 of them the post is sent without its saved videos, then as text only, and if that fails too
   it is left out.
-- When EFB stops, the plugin starts no more calls to Telegram and waits for the one under way, so that its result is
-  saved before ETM shuts down and the message is not sent again after the restart. That is a matter of seconds, or at
+- When EFB stops, the plugin starts no more calls to Telegram and waits for those under way, so that their results are
+  saved before ETM shuts down and no message is sent again after the restart. That is a matter of seconds, or at
   most 5 minutes if Telegram or the server of saved files does not answer; the stop time limit of EFB's service
   (`TimeoutStopSec` in systemd) should allow for it.
 - Every message the plugin bridges passes through unchanged.
@@ -62,11 +68,12 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
 
 - Python 3.10 or newer, ehforwarderbot 2.1.1 or newer.
 - ETM from the [Ovler-Young fork](https://github.com/Ovler-Young/efb-telegram-master), branch `dev`. The plugin
-  uses ETM's database models and connection handling and posts through ETM's main bot, so the ETM release on PyPI
-  does not work.
+  uses ETM's database models and connection handling and posts through ETM's bots, so the ETM release on PyPI does
+  not work.
 - The QQ plugin (`milkice.qq`), connected to a go-cqhttp build that has the `get_qzone_feeds` action
   ([Ovler-Young/go-cqhttp](https://github.com/Ovler-Young/go-cqhttp), `09eba08` or newer).
-- A Telegram forum group in which ETM's main bot is an admin that can manage topics and pin messages.
+- A Telegram forum group in which ETM's main bot is an admin that can manage topics and pin messages. Auxiliary bots
+  (`auxiliary_bots` in ETM's configuration) only need to be members that may send messages with pictures and videos.
 
 ## Install
 
@@ -123,16 +130,20 @@ database.
 | Table | Holds |
 |---|---|
 | `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id` once it is posted, `error` if it was left out or its message was not edited to show its time, `dated`: whether its message starts with its time (empty for messages sent by a version without this column) |
-| `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `refused`: the nickname Telegram refused as the name, `intro_id`, the pinned first message, and `pinned` once Telegram has answered the pin |
+| `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `refused`: the nickname Telegram refused as the name, `intro_id`, the pinned first message, `pinned` once Telegram has answered the pin, and `bot_id`, the Telegram ID of the bot that sends their posts (empty until their next post) |
 | `qzone_fetch` | One row: the saved `cursor` and `stop_at` of the read under way, and `backfilled` once the first full read is done |
 
-The plugin creates the tables on start if they are missing (and adds the columns `dated` and `refused` to older ones),
-and sends again the posts Telegram refused as empty (`error` is `Rich_message_content_required`). With EFB stopped you
-can:
+The plugin creates the tables on start if they are missing (and adds the columns `dated`, `refused` and `bot_id` to
+older ones), and sends again the posts Telegram refused as empty (`error` is `Rich_message_content_required`). With EFB
+stopped you can:
 
 - send again the posts that were left out: `UPDATE qzone_post SET error = NULL WHERE message_id IS NULL;`
 - end the first full read where it is: `UPDATE qzone_fetch SET backfilled = TRUE, cursor = NULL, stop_at = NULL;`
 - move a poster to a new topic (for example after deleting theirs): `DELETE FROM qzone_author WHERE uin = <QQ number>;`
+
+To give a poster another bot, set `bot_id`; EFB can keep running. A post under way is still sent by the old bot, and the
+next one by the new bot once that is done. If the ID is not one of ETM's bots, the main bot sends. To spread all posters
+over the bots anew: `UPDATE qzone_author SET bot_id = NULL;`
 
 To count the messages that were not edited to show their time, by reason:
 `SELECT error, COUNT(*) FROM qzone_post WHERE message_id IS NOT NULL AND error IS NOT NULL GROUP BY error;`
