@@ -36,6 +36,12 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   plugin does not save videos there itself, and what it downloads for a message it keeps in memory, up to 50 MB a file.
 - A picture that holds a video is sent as that video, from the saved file or else downloaded from its link. If neither
   works, its still picture is sent.
+- A post that Telegram refuses, or whose topic or topic's first message it refuses, is left out with the reason in
+  `error`, and the next post is sent. When a post fails in another way, for example because a large upload takes too
+  long, it is tried again a minute later. The plugin first makes a small call to Telegram (the group shows the bot as
+  typing). If that fails as well, there is an outage: the post waits for its end, however long it takes. If it works,
+  the try counts: after 3 of them the post is sent without its saved videos, then as text only, and if that fails too
+  it is left out.
 - When EFB stops, the plugin starts no more calls to Telegram and waits for the one under way, so that its result is
   saved before ETM shuts down and the message is not sent again after the restart. That is a matter of seconds, or at
   most 5 minutes if Telegram does not answer; the stop time limit of EFB's service (`TimeoutStopSec` in systemd)
@@ -94,7 +100,7 @@ database.
 
 | Table | Holds |
 |---|---|
-| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id` once it is posted, `error` if Telegram refused it or its message was not edited to show its time, `dated`: whether its message starts with its time (empty for messages sent by a version without this column) |
+| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id` once it is posted, `error` if it was left out or its message was not edited to show its time, `dated`: whether its message starts with its time (empty for messages sent by a version without this column) |
 | `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `refused`: the nickname Telegram refused as the name, `intro_id`, the pinned first message, and `pinned` once Telegram has answered the pin |
 | `qzone_fetch` | One row: the saved `cursor` and `stop_at` of the read under way, and `backfilled` once the first full read is done |
 
@@ -102,7 +108,7 @@ The plugin creates the tables on start if they are missing (and adds the columns
 and sends again the posts Telegram refused as empty (`error` is `Rich_message_content_required`). With EFB stopped you
 can:
 
-- send the posts Telegram refused again: `UPDATE qzone_post SET error = NULL WHERE message_id IS NULL;`
+- send again the posts that were left out: `UPDATE qzone_post SET error = NULL WHERE message_id IS NULL;`
 - end the first full read where it is: `UPDATE qzone_fetch SET backfilled = TRUE, cursor = NULL, stop_at = NULL;`
 - move a poster to a new topic (for example after deleting theirs): `DELETE FROM qzone_author WHERE uin = <QQ number>;`
 
