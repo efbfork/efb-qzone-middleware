@@ -5,13 +5,18 @@ Feed rows are synthetic and shaped like the real ones (field paths of the friend
 
 import asyncio
 import datetime
+import io
 import itertools
 import threading
+import urllib.request
+from http.client import HTTPResponse
 from types import SimpleNamespace
+from urllib.error import HTTPError
 
 import pytest
 from efb_telegram_master.db import ChatAssoc, MsgLog, SlaveChatInfo, TopicAssoc, database
 from peewee import SqliteDatabase
+from PIL import Image
 from telegram import InputFile
 from telegram.error import BadRequest, TimedOut
 
@@ -118,12 +123,12 @@ class FakeBot:
         rich = api_kwargs["rich_message"]
         if self.refuse_urls and any(item["media"]["media"].startswith("https://") for item in rich.get("media", [])):
             raise BadRequest("Rich_message_photo_no_media_found")
+        files = {key: value for key, value in api_kwargs.items() if isinstance(value, InputFile)}
         if endpoint == "editMessageText":
-            self.log.append(("edit", api_kwargs["message_id"], rich))
+            self.log.append(("edit", api_kwargs["message_id"], rich, files))
             return {"message_id": api_kwargs["message_id"]}
         if self.crash_at == len(self.sends):
             raise Crash
-        files = {key: value for key, value in api_kwargs.items() if isinstance(value, InputFile)}
         message_id = next(self.ids)
         self.log.append(("send", api_kwargs["message_thread_id"], message_id, rich, files))
         return {"message_id": message_id}
@@ -151,6 +156,27 @@ def etm(tmp_path, monkeypatch):
         MsgLog.create(master_msg_id=message, slave_origin_uid="milkice.qq private_10003", time=time, **sent)
     yield
     database.close()
+
+
+def answer_downloads(monkeypatch, answers: dict[str, tuple[str, bytes, int]]) -> None:
+    """Answer the plugin's downloads by URL with a type, a body and the length announced for it; refuse all others."""
+
+    def urlopen(request, timeout):
+        if request.full_url not in answers:
+            raise HTTPError(request.full_url, 403, "Forbidden", None, None)
+        mime, body, length = answers[request.full_url]
+        head = f"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {length}\r\n\r\n".encode()
+        response = HTTPResponse(SimpleNamespace(makefile=lambda mode: io.BytesIO(head + body)))
+        response.begin()
+        return response
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+
+def png(width: int, height: int) -> bytes:
+    file = io.BytesIO()
+    Image.new("RGB", (width, height)).save(file, "PNG")
+    return file.getvalue()
 
 
 def drain(mirror: Mirror) -> None:
@@ -432,7 +458,7 @@ def test_messages_of_history_posts_sent_by_an_older_version_are_edited_once_afte
     database.execute_sql("ALTER TABLE qzone_post DROP COLUMN dated")
 
     monkeypatch.setattr(mirror_module, "START_DELAY", 0)
-    monkeypatch.setattr(mirror_module, "download", lambda url: None)
+    answer_downloads(monkeypatch, {})
     bot.refuse_urls = True  # and the picture of h2 can no longer be had
     mirror.fetch_loop = mirror.send_loop = lambda: None
     mirror.run()
@@ -447,3 +473,34 @@ def test_messages_of_history_posts_sent_by_an_older_version_are_edited_once_afte
     assert bot.log[-1][1] == 1 and bot.log[-1][2] == {"html": "<p><code>2023-11-15 06:13:20</code></p><p>旧的</p>"}
     assert [post.dated for post in QzonePost.select().order_by(QzonePost.time)] == [True, False, None, False]
     assert not Mirror(CHAT, 600, bot, qq).date_next()  # a restart edits nothing again
+
+
+def test_an_edit_puts_only_the_same_pictures_into_a_sent_message(etm, monkeypatch):
+    signed, unsigned = "https://m.qpic.cn/psc?/A/{}/b&dis_t=1", "https://photonjmaz.photo.store.qq.com/psc?/A/{}/b"
+    same, other = png(40, 30), png(20, 20)
+    cases = {  # the picture's URL, what it gives now, and what is recorded
+        "same": (signed, ("image/png", same, len(same)), None),
+        "same-unsigned": (unsigned, ("image/png", other, len(other)), None),  # there the feed's size is not exact
+        "placeholder": (signed, ("image/png", other, len(other)), "Not edited: photo has another size now"),
+        "page": (unsigned, ("text/html", b"<html>", 6), "Not edited: photo is now text/html"),
+        "cut": (signed, ("image/png", same[:-9], len(same)), "Not edited: photo not readable (ValueError)"),
+        "refused": (signed, None, "Not edited: photo not readable (403)"),
+    }
+    rows, answers = [], {}
+    for time, (cell, (url, answer, _)) in enumerate(cases.items(), 1):
+        picture = {"photourl": {"1": {"url": url.format(cell), "width": 40, "height": 30}}}
+        rows.append(row(cell, 10001, "昵称A", time, cell, pic={"picdata": [picture], "uploadnum": 1}))
+        if answer:
+            answers[url.format(cell)] = answer
+    answer_downloads(monkeypatch, answers)
+    bot = FakeBot()
+    mirror = Mirror(CHAT, 600, bot, FakeQQ({"": (rows[::-1], "")}))
+    assert not mirror.fetch_page()
+    QzonePost.update(message_id=QzonePost.time).execute()  # sent by a version that did not start them with the time
+    while mirror.date_next():
+        pass
+
+    assert [entry[1] for entry in bot.log] == [1, 2]  # the messages edited
+    assert [files["p0"].input_file_content for *_, files in bot.log] == [same, other]  # Telegram gets what was checked
+    recorded = [(post.dated, post.error) for post in QzonePost.select().order_by(QzonePost.time)]
+    assert recorded == [(error is None, error) for _, _, error in cases.values()]

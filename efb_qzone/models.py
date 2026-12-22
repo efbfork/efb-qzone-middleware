@@ -17,7 +17,7 @@ class QzonePost(BaseModel):
     time = BigIntegerField()  # comm.time, Unix seconds
     raw = TextField()  # the row's JSON
     message_id = BigIntegerField(null=True)  # the Telegram message, once sent
-    error = TextField(null=True)  # why Telegram refused it, if it did
+    error = TextField(null=True)  # why Telegram refused it; once sent, why its message was not edited to show its time
     dated = BooleanField(null=True)  # the message starts with the post's time; None: not sent, or by an older version
 
     class Meta:

@@ -23,6 +23,7 @@ class Media:
     id: str  # names the media in the HTML and in the request
     kind: str  # "photo" or "video"
     url: str
+    size: tuple[int, int] = (0, 0)  # a picture's width and height in the feed; 0 when the feed does not know them
 
     def tag(self) -> str:
         if self.kind == "photo":
@@ -65,9 +66,10 @@ def photos(picdata, prefix: str) -> list[Media]:
     items = []
     for photo in picdata or []:
         sizes = photo.get("photourl") or {}
-        url = (sizes.get("1") or sizes.get("0") or {}).get("url")  # "1" is full size on m.qpic.cn
-        if url:
-            items.append(Media(f"{prefix}{len(items)}", "photo", url))
+        full = sizes.get("1") or sizes.get("0") or {}  # "1" is full size on m.qpic.cn
+        if url := full.get("url"):
+            size = (full.get("width") or 0, full.get("height") or 0)
+            items.append(Media(f"{prefix}{len(items)}", "photo", url, size))
     return items
 
 
