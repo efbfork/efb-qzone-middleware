@@ -105,21 +105,25 @@ class Saved:
     password_file: str = ""  # holds the password, or a line QQIMG_WEBDAV_PASSWORD=<password>
 
     def open(self, name: str) -> HTTPResponse | None:
-        """The server's answer with the file, or None if it has no such file. If it does not answer, or answers with
-        anything else, the error goes up."""
-        request = urllib.request.Request(f"{self.url.rstrip('/')}/{name[:2]}/{name}")
+        """The server's answer with the file, or None if it has the folder but no such file. If it does not answer, or
+        answers with anything else, the error goes up."""
+        try:
+            return self.request("GET", f"{name[:2]}/{name}")
+        except HTTPError as error:
+            if error.code != 404:
+                raise
+        self.request("HEAD", "").close()  # a server whose disk is not mounted has no folder either: 404 again
+        return None
+
+    def request(self, method: str, path: str) -> HTTPResponse:
+        request = urllib.request.Request(f"{self.url.rstrip('/')}/{path}", method=method)
         if self.user:
             password = Path(self.password_file).expanduser().read_text("utf-8").strip()
             if line := re.search(r"^QQIMG_WEBDAV_PASSWORD=(.*)$", password, re.MULTILINE):
                 password = line[1].strip().strip("'\"")
             login = b64encode(f"{self.user}:{password}".encode()).decode()
             request.add_unredirected_header("Authorization", f"Basic {login}")
-        try:
-            return urllib.request.urlopen(request, timeout=30)
-        except HTTPError as error:
-            if error.code == 404:
-                return None
-            raise
+        return urllib.request.urlopen(request, timeout=30)
 
 
 def history_end():

@@ -208,8 +208,8 @@ def etm(tmp_path, monkeypatch):
 @pytest.fixture
 def server(tmp_path, monkeypatch):
     """The server of saved files, with a login: it has those in ``folder``, and ``saved`` is the plugin's setting for
-    it. ``trouble`` is what goes wrong there: an error status, "silent" for no answer, or "cut" for one that ends early.
-    The plugin's copies of the files go to ``copies``."""
+    it. ``trouble`` is what goes wrong there: an error status, for the folder too (404 is a server without its disk),
+    "silent" for no answer, or "cut" for one that ends early. The plugin's copies of the files go to ``copies``."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -217,14 +217,17 @@ def server(tmp_path, monkeypatch):
             if server.trouble == "silent":
                 return
             file = server.folder / self.path.removeprefix("/dav/saved/")
-            status = server.trouble if isinstance(server.trouble, int) else 200 if file.is_file() else 404
+            found = file.is_dir() if self.command == "HEAD" else file.is_file()
+            status = server.trouble if isinstance(server.trouble, int) else 200 if found else 404
             if self.headers["Authorization"] != f"Basic {b64encode(b'someone:secret').decode()}":
                 status = 401
-            data = file.read_bytes() if status == 200 else b""
+            data = file.read_bytes() if status == 200 and self.command == "GET" else b""
             self.send_response(status)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data[:-1] if server.trouble == "cut" else data)
+
+        do_HEAD = do_GET
 
         def log_message(self, *args):
             pass
@@ -829,7 +832,7 @@ def test_saved_pictures_are_uploaded_or_sent_by_link_if_telegram_refuses_the_fil
     assert warnings(caplog, "is sent") == [f"QQ Zone post {QzonePost.get(QzonePost.time == 4).id} {reason}"]
 
 
-@pytest.mark.parametrize("trouble", [503, "silent", "cut", "login"])
+@pytest.mark.parametrize("trouble", [503, 404, "silent", "cut", "login"])
 def test_posts_wait_while_the_server_of_saved_files_does_not_give_them(etm, monkeypatch, server, caplog, trouble):
     rows = [row("w1", 10001, "昵称A", 1, "要修改", 1), row("w2", 10001, "昵称A", 2, "要发送", 1)]
     answer_downloads(monkeypatch, {picture(0)["photourl"]["1"]["url"]: ("image/jpeg", b"linked", 6)})  # works too

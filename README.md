@@ -31,8 +31,9 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   text only.
 - QQ's links to videos expire 6 hours after the feed is read. Pictures and videos can be saved in a folder on a WebDAV
   server (`saved_url`, see [Configure](#configure)). A saved file is uploaded instead of using its link, for new messages
-  and for edits. If the server says that it does not have the file (404), the link is used. If it does not answer, or
-  answers with another error, the post waits and is tried again a minute later, for as long as that lasts.
+  and for edits. If the server has the folder but not the file (404), the link is used. If the folder is missing too, for
+  example because the server's disk is not mounted, the post waits and is tried again a minute later, for as long as
+  that lasts. The same goes for a server that does not answer, or answers with another error.
 - A saved file is `<first two characters of the name>/<name>` in that folder. Its name is
   `<SHA-256 of the post's key, in hexadecimal>-<place>`, with the ending `.jpg` for a picture of any type and `.mp4` for
   a video. The place is `v0` for the post's own video, `p0`, `p1` and so on for its pictures in the feed's order, `c0`
