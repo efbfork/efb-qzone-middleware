@@ -394,7 +394,8 @@ def test_a_post_with_more_pictures_than_the_feed_links_to_it_in_qq_zone():
     assert render(post, {})[0].endswith(f"<p><i>共 12 张照片，动态里只有前 9 张</i> {link}</p>")
 
     post["comm"]["curlikekey"] = "http://user.qzone.qq.com/10001/batchphoto/V1album/1700000000"  # an album upload
-    assert render(post, {})[0].endswith("<p><i>共 12 张照片，动态里只有前 9 张</i></p>")
+    link = '<a href="https://user.qzone.qq.com/10001/photo/V1album">查看原动态</a>'
+    assert render(post, {})[0].endswith(f"<p><i>共 12 张照片，动态里只有前 9 张</i> {link}</p>")
 
 
 def test_posts_of_the_feeds_history_start_with_their_time_and_new_posts_do_not(etm):

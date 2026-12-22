@@ -11,8 +11,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   posts found on a later page do not come after newer ones. Each post is one Telegram rich message: text,
   QQ faces (as the custom emoji the QQ plugin uses, or as emoji or `/name`), pictures and videos, shared links, and
   reposts shown as a quote with the original poster's name, followed by the original's pictures or video. A post with
-  more pictures than the 9 the feed carries says so and links to the post in QQ Zone. Messages are sent 4 seconds
-  apart.
+  more pictures than the 9 the feed carries says so and links to the post in QQ Zone, or to the album if it is an
+  album upload. Messages are sent 4 seconds apart.
 - The posts of the first full read start with their time in Beijing time (`YYYY-MM-DD HH:MM:SS`, monospace); posts
   found by later reads do not. Messages of such posts sent by a version without this line are edited to add it, one
   every 4 seconds while no post waits to be sent. A message whose pictures or videos can no longer be fetched is left

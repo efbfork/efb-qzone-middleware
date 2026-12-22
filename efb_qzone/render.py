@@ -13,7 +13,7 @@ from pathlib import Path
 FACES: dict[str, list[str]] = json.loads(Path(__file__).with_name("qzone_faces.json").read_text("utf-8"))
 TOKEN_RE = re.compile(r"\[em\]e(?P<code>\d+)\[/em\]|@\{uin:\d+,nick:(?P<nick>[^}]*)\}")
 AUTHOR_RE = re.compile(r"qzone\.qq\.com/(\d+)/")
-LINK_RE = re.compile(r"https?://(user\.qzone\.qq\.com/\d+/(?:mood|blog)/[0-9A-Za-z]+)")  # a post's or blog's like key
+LINK_RE = re.compile(r"https?://(user\.qzone\.qq\.com/\d+/(?:mood|blog|photo)/[0-9A-Za-z]+)")
 BEIJING = datetime.timezone(datetime.timedelta(hours=8))
 LONG_QUOTE = 300  # characters; a longer original is quoted collapsed
 
@@ -79,12 +79,13 @@ def media_html(items: list[Media], dropped: frozenset[str]) -> str:
 
 
 def more_html(pic: dict | None, key: str | None) -> str:
-    """The feed gives at most 9 pictures; say so when the post has more, with a link to the post in QQ Zone when
-    ``key`` (the row's like key for it) is the post's address."""
+    """The feed gives at most 9 pictures; say so when the post has more, with a link to the post in QQ Zone (for an
+    album upload, to the album) made from ``key``, the row's like key for it."""
     shown, total = len((pic or {}).get("picdata") or []), (pic or {}).get("uploadnum") or 0
     if total <= shown:
         return ""
-    link = LINK_RE.fullmatch(key or "")
+    # A post's or blog's key is its address; an album upload's is .../batchphoto/<album>/<upload>
+    link = LINK_RE.fullmatch(re.sub(r"/batchphoto/([^/]+)/.+", r"/photo/\1", key or ""))
     more = f' <a href="https://{link[1]}">查看原动态</a>' if link else ""
     return f"<p><i>共 {total} 张照片，动态里只有前 {shown} 张</i>{more}</p>"
 
