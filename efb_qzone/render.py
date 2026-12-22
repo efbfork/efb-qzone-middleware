@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import re
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ FACES: dict[str, list[str]] = json.loads(Path(__file__).with_name("qzone_faces.j
 TOKEN_RE = re.compile(r"\[em\]e(?P<code>\d+)\[/em\]|@\{uin:\d+,nick:(?P<nick>[^}]*)\}")
 AUTHOR_RE = re.compile(r"qzone\.qq\.com/(\d+)/")
 LINK_RE = re.compile(r"https?://(user\.qzone\.qq\.com/\d+/(?:mood|blog)/[0-9A-Za-z]+)")  # a post's or blog's like key
+BEIJING = datetime.timezone(datetime.timedelta(hours=8))
 LONG_QUOTE = 300  # characters; a longer original is quoted collapsed
 
 
@@ -87,8 +89,9 @@ def more_html(pic: dict | None, key: str | None) -> str:
     return f"<p><i>共 {total} 张照片，动态里只有前 {shown} 张</i>{more}</p>"
 
 
-def render(post: dict, faces: dict, dropped: frozenset[str] = frozenset(), plain: bool = False):
-    """The HTML and its media for one feed row; ``dropped`` media show as a note, ``plain`` drops custom emoji."""
+def render(post: dict, faces: dict, dated: bool = False, dropped: frozenset[str] = frozenset(), plain: bool = False):
+    """The HTML and its media for one feed row; ``dated`` starts it with the post's time, ``dropped`` media show as a
+    note, ``plain`` drops custom emoji."""
     blocks: list[str] = []
     media: list[Media] = []
 
@@ -97,6 +100,9 @@ def render(post: dict, faces: dict, dropped: frozenset[str] = frozenset(), plain
         blocks.append(media_html(items, dropped))
 
     comm = post.get("comm") or {}
+    if dated:
+        when = datetime.datetime.fromtimestamp(comm["time"], BEIJING)
+        blocks.append(f"<p><code>{when:%Y-%m-%d %H:%M:%S}</code></p>")
     if remark := (post.get("remark") or {}).get("remark"):  # album uploads: "上传了1张照片到相册《…》"
         blocks.append(f"<p><i>{escape(remark)}</i></p>")
     if text := (post.get("summary") or {}).get("summary"):

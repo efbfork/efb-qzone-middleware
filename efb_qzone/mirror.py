@@ -48,6 +48,12 @@ def download(url: str) -> bytes | None:
     return data if 0 < len(data) <= MAX_MEDIA else None
 
 
+def history_end():
+    """The time of the first post stored. The first read starts at the newest post, so the posts it stores (the feed's
+    history) are no newer than this; later reads store the posts that came after."""
+    return QzonePost.select(QzonePost.time).order_by(QzonePost.id).limit(1)
+
+
 def topic_name(nickname: str | None, uin: int) -> str:
     name = (nickname or "").strip() or str(uin)
     return name if len(name) <= TOPIC_NAME_LIMIT else name[: TOPIC_NAME_LIMIT - 1] + "…"
@@ -189,7 +195,7 @@ class Mirror:
     def send_loop(self) -> None:
         while True:
             try:
-                delay = 0 if self.send_next() else IDLE_DELAY
+                delay = 0 if self.send_next() or self.date_next() else IDLE_DELAY
             except RetryAfter as error:
                 retry = error.retry_after
                 delay = retry.total_seconds() if isinstance(retry, datetime.timedelta) else float(retry)
@@ -213,17 +219,46 @@ class Mirror:
                 .order_by(QzonePost.time, QzonePost.id.desc())  # a page lists newest first
                 .first()
             )
+            history = history_end().scalar()
         if post is None:
             return False
+        post.dated = post.time <= history  # a post from the feed's history starts with its time
         row = json.loads(post.raw)
         thread = self.topic(post.uin, row["userinfo"]["user"].get("nickname"))
         try:
-            post.message_id = self.send_rich(thread, partial(render, row, self.qq.qq_face_map()))
+            post.message_id = self.send_rich(thread, partial(render, row, self.qq.qq_face_map(), post.dated))
         except BadRequest as error:  # Telegram refuses this post for good: note why and go on
             log.warning("QQ Zone post %s was refused: %s", post.key, error)
             post.error = str(error)
         with connection_scope(database):
-            post.save(only=[QzonePost.message_id, QzonePost.error])
+            post.save(only=[QzonePost.message_id, QzonePost.error, QzonePost.dated])
+        return True
+
+    def date_next(self) -> bool:
+        """Edit the oldest message of a post from the feed's history sent by a version that did not start it with the
+        post's time, so that it does; False when there is none. Called only when no post waits to be sent.
+
+        The edit sends the whole message again. If Telegram refuses it, also because a picture or video can no longer
+        be fetched, the message stays as it is.
+        """
+        with connection_scope(database):
+            post = (
+                QzonePost.select()
+                .where(QzonePost.message_id.is_null(False), QzonePost.dated.is_null(), QzonePost.time <= history_end())
+                .order_by(QzonePost.message_id)
+                .first()
+            )
+        if post is None:
+            return False
+        build = partial(render, json.loads(post.raw), self.qq.qq_face_map(), True)
+        try:  # a timeout or network error goes up: the edit is tried again
+            self.send_rich(None, build, edit=post.message_id, whole=True)
+            post.dated = True
+        except BadRequest as error:
+            log.warning("QQ Zone post %s: its message could not be edited to show its time: %s", post.key, error)
+            post.dated = False
+        with connection_scope(database):
+            post.save(only=[QzonePost.dated])
         return True
 
     def topic(self, uin: int, nickname: str | None) -> int:
@@ -305,11 +340,12 @@ class Mirror:
             return f"https://t.me/c/{chat[4:]}/{message.master_msg_id.split('.', 1)[1]}", name
         return None
 
-    def send_rich(self, thread_id: int, build, edit: int | None = None) -> int:
+    def send_rich(self, thread_id: int | None, build, edit: int | None = None, whole: bool = False) -> int:
         """Send ``build()`` as a rich message, or put it in place of the message ``edit``, and return its id.
 
         Telegram fetches the media from their URLs. If it cannot, they are downloaded and uploaded, leaving out
         those that cannot be downloaded; if Telegram still refuses, the message goes without media or custom emoji.
+        With ``whole``, nothing is left out: Telegram's refusal is raised instead.
         """
         html, media = build()
         try:
@@ -320,6 +356,8 @@ class Mirror:
             refused = error
         if media:
             files = {item.id: data for item in media if (data := download(item.url))}
+            if whole and len(files) < len(media):
+                raise refused
             html, _ = build(dropped=frozenset(item.id for item in media if item.id not in files))
             uploads = [
                 (item.id, item.kind, InputFile(files[item.id], filename=f"{item.id}.{EXTENSIONS[item.kind]}"))
@@ -333,14 +371,16 @@ class Mirror:
                     return edit
                 refused = error
         plain, _ = build(dropped=frozenset(item.id for item in media), plain=True)
-        if not media and plain == html:
+        if whole or (not media and plain == html):
             raise refused
         log.info(
             "%s a QQ Zone message without media or custom emoji after: %s", "Editing" if edit else "Sending", refused
         )
         return self._send(thread_id, plain, [], edit)
 
-    def _send(self, thread_id: int, html: str, media: list[tuple[str, str, str | InputFile]], edit: int | None) -> int:
+    def _send(
+        self, thread_id: int | None, html: str, media: list[tuple[str, str, str | InputFile]], edit: int | None
+    ) -> int:
         """One sendRichMessage call, or editMessageText for ``edit``. ETM queues no such call, so the main bot makes
         it directly, paced here."""
         rich: dict = {"html": html}

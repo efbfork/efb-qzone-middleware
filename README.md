@@ -13,6 +13,10 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   reposts shown as a quote with the original poster's name, followed by the original's pictures or video. A post with
   more pictures than the 9 the feed carries says so and links to the post in QQ Zone. Messages are sent 4 seconds
   apart.
+- The posts of the first full read start with their time in Beijing time (`YYYY-MM-DD HH:MM:SS`, monospace); posts
+  found by later reads do not. Messages of such posts sent by a version without this line are edited to add it, one
+  every 4 seconds while no post waits to be sent. A message whose pictures or videos can no longer be fetched is left
+  as it is.
 - Each poster gets a topic named after their nickname, created with their first post. The topic's first message is
   pinned. It shows their avatar, nickname, QQ number and a link to the bridged chat with them (for a linked group
   without topics, to their newest message there), or says that there is none. When the nickname changes, the topic is
@@ -74,12 +78,12 @@ database.
 
 | Table | Holds |
 |---|---|
-| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id` once it is posted, `error` if Telegram refused it |
+| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id` once it is posted, `error` if Telegram refused it, `dated`: whether its message starts with its time (empty for messages sent by a version without this column) |
 | `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `intro_id`, the pinned first message, and `pinned` once Telegram has answered the pin |
 | `qzone_fetch` | One row: the saved `cursor` and `stop_at` of the read under way, and `backfilled` once the first full read is done |
 
-The plugin creates the tables on start if they are missing, and sends again the posts Telegram refused as empty
-(`error` is `Rich_message_content_required`). With EFB stopped you can:
+The plugin creates the tables on start if they are missing (and adds `dated` to an older `qzone_post`), and sends
+again the posts Telegram refused as empty (`error` is `Rich_message_content_required`). With EFB stopped you can:
 
 - send the posts Telegram refused again: `UPDATE qzone_post SET error = NULL WHERE error IS NOT NULL;`
 - end the first full read where it is: `UPDATE qzone_fetch SET backfilled = TRUE, cursor = NULL, stop_at = NULL;`

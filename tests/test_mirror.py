@@ -353,7 +353,8 @@ def test_a_repost_of_pictures_only_is_sent_with_its_author_and_pictures_also_if_
     mirror.run()  # a start sends again the posts refused as empty, and no other
     drain(mirror)
 
-    assert [rich["html"] for _, _, _, rich, _ in bot.sends][1:] == [html]  # after the poster's first message
+    sent = [rich["html"] for _, _, _, rich, _ in bot.sends][1:]  # after the poster's first message
+    assert sent == ["<p><code>1970-01-01 08:01:00</code></p>" + html]
 
 
 def test_share_album_and_video_rows():
@@ -379,7 +380,10 @@ def test_media_telegram_cannot_fetch_are_uploaded_or_left_out(etm, monkeypatch):
     assert intro[3]["media"] == [{"id": "a0", "media": {"type": "photo", "media": "attach://a0"}}]
     assert post[3]["media"] == [{"id": "p0", "media": {"type": "photo", "media": "attach://p0"}}]
     assert list(post[4]) == ["p0"] and post[4]["p0"].filename == "p0.jpg"
-    assert post[3]["html"] == '<p>两张图</p><img src="tg://photo?id=p0"/><p><i>[1 个图片或视频无法加载]</i></p>'
+    assert post[3]["html"] == (
+        '<p><code>1970-01-01 08:00:01</code></p><p>两张图</p><img src="tg://photo?id=p0"/>'
+        "<p><i>[1 个图片或视频无法加载]</i></p>"
+    )
 
 
 def test_a_post_with_more_pictures_than_the_feed_links_to_it_in_qq_zone():
@@ -391,3 +395,49 @@ def test_a_post_with_more_pictures_than_the_feed_links_to_it_in_qq_zone():
 
     post["comm"]["curlikekey"] = "http://user.qzone.qq.com/10001/batchphoto/V1album/1700000000"  # an album upload
     assert render(post, {})[0].endswith("<p><i>共 12 张照片，动态里只有前 9 张</i></p>")
+
+
+def test_posts_of_the_feeds_history_start_with_their_time_and_new_posts_do_not(etm):
+    qq = FakeQQ({"": ([A2, A0], "")})
+    bot = FakeBot()
+    mirror = Mirror(CHAT, 600, bot, qq)
+    assert not mirror.fetch_page()  # the first read
+    qq.pages = {"": ([B3, A2], "")}  # a later read finds B3
+    drain(mirror)
+
+    a0, a2, b3 = [rich["html"] for _, _, _, rich, _ in bot.sends if "<h3>" not in rich["html"]]
+    assert a0 == "<p><code>1970-01-01 08:00:50</code></p><p>A 的第一条</p>"  # Beijing time
+    assert a2.startswith("<p><code>1970-01-01 08:03:20</code></p><p>A 的第二条</p>")
+    assert b3 == "<p>B 的说说</p>"
+    assert not [entry for entry in bot.log if entry[0] == "edit"]
+
+
+def test_messages_of_history_posts_sent_by_an_older_version_are_edited_once_after_new_posts(etm, monkeypatch):
+    old, pictured = row("h1", 10001, "昵称A", 1700000000, "旧的"), row("h2", 10002, "昵称B", 1700000100, "旧图", 1)
+    live, new = row("l1", 10001, "昵称A", 1700000200, "新的"), row("n1", 10003, "昵称C", 1700000300, "升级后")
+    qq = FakeQQ({"": ([pictured, old], "")})
+    bot = FakeBot()
+    mirror = Mirror(CHAT, 600, bot, qq)
+    assert not mirror.fetch_page()  # the first read
+    qq.pages = {"": ([live, pictured], "")}
+    assert not mirror.fetch_page()  # a later read
+    for message_id, post in enumerate((old, pictured, live), 1):  # sent by the older version, which had no column
+        QzonePost.update(message_id=message_id).where(QzonePost.key == post["comm"]["ugckey"]).execute()
+    database.execute_sql("ALTER TABLE qzone_post DROP COLUMN dated")
+
+    monkeypatch.setattr(mirror_module, "START_DELAY", 0)
+    monkeypatch.setattr(mirror_module, "download", lambda url: None)
+    bot.refuse_urls = True  # and the picture of h2 can no longer be had
+    mirror.fetch_loop = mirror.send_loop = lambda: None
+    mirror.run()
+    del mirror.send_loop
+    qq.pages = {"": ([new, live], "")}
+    assert not mirror.fetch_page()
+    mirror.stopped = SimpleNamespace(wait=lambda delay: delay > 0)  # the send loop runs until it has nothing to do
+    mirror.send_loop()
+
+    kinds = [entry[0] for entry in bot.log]
+    assert kinds == ["topic", "send", "pin", "send", "edit"]  # the new post first
+    assert bot.log[-1][1] == 1 and bot.log[-1][2] == {"html": "<p><code>2023-11-15 06:13:20</code></p><p>旧的</p>"}
+    assert [post.dated for post in QzonePost.select().order_by(QzonePost.time)] == [True, False, None, False]
+    assert not Mirror(CHAT, 600, bot, qq).date_next()  # a restart edits nothing again
