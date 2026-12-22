@@ -967,11 +967,12 @@ def test_nothing_is_left_of_the_copies_of_saved_files(etm, monkeypatch, server):
     assert all(copy.closed for copy in copies)
 
     server.asked = 0
-    mirror.stopped.set()  # while the first of two files is read
+    mirror.stopped.set()  # while the two files are read
+    monkeypatch.setattr(mirror, "pace", Mock(side_effect=AssertionError("both were read to the end")))
     with pytest.raises(Stopped):
         QzonePost.update(dated=None).where(QzonePost.time == 1).execute()
         mirror.date_next()
-    assert server.asked == 1 and len(copies) == 5 and copies[-1].closed
+    assert server.asked == 2 and len(copies) == 6 and all(copy.closed for copy in copies)
 
 
 def test_videos_among_the_pictures_are_sent_as_videos_or_else_as_their_still_pictures(etm, monkeypatch, server, caplog):
@@ -983,7 +984,7 @@ def test_videos_among_the_pictures_are_sent_as_videos_or_else_as_their_still_pic
 
     rows = [
         row("s1", 10001, "昵称A", 1, "已保存", pic={"picdata": [clip(1), picture(2), clip(3)]}),
-        row("s2", 10001, "昵称A", 2, "太大", pic={"picdata": [clip(4), clip(5)]}),
+        row("s2", 10001, "昵称A", 2, "太大", pic={"picdata": [clip(4), clip(5)]}, video=clip(8)["videodata"]),
         row("s3", 10001, "昵称A", 3, original=quoted(6)),
         row("s4", 10001, "昵称A", 4, original=quoted(7)),
     ]
@@ -999,6 +1000,7 @@ def test_videos_among_the_pictures_are_sent_as_videos_or_else_as_their_still_pic
         (2, "p0.mp4", b"large"),
         (2, "p1.mp4", b"larger"),
         (2, "p1.jpg", b"still"),
+        (2, "v0.mp4", b"own"),
         (4, "o0.jpg", b"still"),
     ):
         saved(server.folder, rows[time - 1], name).write_bytes(data)
@@ -1010,12 +1012,17 @@ def test_videos_among_the_pictures_are_sent_as_videos_or_else_as_their_still_pic
     posts = [(rich, files) for _, _, _, rich, files in bot.sends[1:]]  # after the topic's first message
     assert [[(item["media"]["type"], item["media"]["media"]) for item in rich["media"]] for rich, _ in posts] == [
         [("video", "attach://p0"), ("photo", still(2)), ("video", "attach://p2")],
-        [("photo", still(4)), ("photo", "attach://p1")],  # the saved videos are too large together
+        [("video", "attach://v0"), ("photo", still(4)), ("photo", "attach://p1")],  # too large with all its videos
         [("video", "attach://o0")],  # not saved, but its link works
         [("photo", "attach://o0")],
     ]
     uploads = [{key: file.input_file_content for key, file in files.items()} for _, files in posts]
-    assert uploads == [{"p0": b"one", "p2": b"three"}, {"p1": b"still"}, {"o0": b"linked"}, {"o0": b"still"}]
+    assert uploads == [
+        {"p0": b"one", "p2": b"three"},
+        {"p1": b"still", "v0": b"own"},
+        {"o0": b"linked"},
+        {"o0": b"still"},
+    ]
     assert [rich["html"].split("</p>", 1)[1] for rich, _ in posts[2:]] == [  # after the time
         '<blockquote>[视频]<cite>原作者</cite></blockquote><video src="tg://video?id=o0"></video>',
         '<blockquote>[图片]<cite>原作者</cite></blockquote><img src="tg://photo?id=o0"/>',
@@ -1230,3 +1237,48 @@ def test_efb_stops_after_the_messages_of_all_bots_are_saved(etm, monkeypatch):
         stop.join(5)
         assert not stop.is_alive() and sorted(sent_by(main)) == [("p1", 2), ("p2", 1)]
     assert len(main.sends) == 2
+
+
+def test_the_saved_files_of_a_post_are_fetched_four_at_a_time(etm, monkeypatch, server):
+    post = row("p1", 11, "昵称", 1, "九张图", 9)
+    for number in range(9):
+        saved(server.folder, post, f"p{number}.jpg").write_bytes(b"%d" % number)
+    four, running, most, fetch = threading.Barrier(4), [], [], Saved.open
+
+    def fetch_together(self, name):
+        running.append(name)
+        most.append(len(running))
+        if "-p8." not in name:
+            four.wait(5)
+        answer = fetch(self, name)
+        running.remove(name)
+        return answer
+
+    monkeypatch.setattr(Saved, "open", fetch_together)
+    bot = FakeBot()
+    drain(Mirror(CHAT, 600, bot, FakeQQ({"": ([post], "")}), saved=server.saved))
+
+    assert max(most) == 4 and len(most) == 9
+    files = {name: file.input_file_content for name, file in bot.sends[-1][-1].items()}
+    assert files == {f"p{number}": b"%d" % number for number in range(9)}
+
+
+def test_only_one_post_with_saved_videos_is_copied_and_sent_at_a_time(etm, monkeypatch, server):
+    rows = [row(f"p{time}", 10 + time, "昵称", time, pic={"picdata": [clip(time)]}) for time in (1, 2)]
+    rows.append(row("p3", 13, "昵称", 3, "一张图", 1))
+    for post, name in zip(rows, ("p0.mp4", "p0.mp4", "p0.jpg")):
+        saved(server.folder, post, name).write_bytes(b"saved")
+    main = FakeBot()
+    records = add_bots(main, 2, 3)
+    for number in (1, 2, 3):
+        person(10 + number, number)
+    mirror = Mirror(CHAT, 600, main, FakeQQ({"": (rows[::-1], "")}), saved=server.saved)
+    assert not mirror.fetch_page()
+    held = [hold(main), hold(records[0].bot)]
+    with sending(mirror, monkeypatch):
+        until(lambda: ("p3", 3) in sent_by(main) and any(taken.is_set() for taken, _ in held))
+        sleep(0.1)  # time for the other video
+        assert server.asked == 2 and len(main.sends) == 2
+        for _, answer in held:
+            answer.set()
+        until(lambda: sorted(sent_by(main)) == [("p1", 1), ("p2", 2), ("p3", 3)])

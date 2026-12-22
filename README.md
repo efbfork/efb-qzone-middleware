@@ -48,8 +48,10 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
 - If Telegram refuses the saved files, their links are tried once before the message is sent as text only: a GIF of more
   than 10 MB, for example, is accepted only by its link. One message can upload 2000 MB if ETM sends through a local Bot
   API server (its flag `local_tdlib_api`), else 50 MB.
-- For each message the plugin copies the saved files to unnamed temporary files, which are gone when it is sent, and also
-  when EFB stops or is killed. What it downloads from QQ it keeps in memory, up to 50 MB a file.
+- For each message the plugin copies the saved files, 4 at a time, to unnamed temporary files, which are gone when it is
+  sent, and also when EFB stops or is killed. Where `/tmp` is in memory they take memory, so only one message with
+  videos is copied and sent at a time, whichever bot sends it. What the plugin downloads from QQ it keeps in memory, up
+  to 50 MB a file.
 - A picture that holds a video is sent as that video, from the saved file or else downloaded from its link. If neither
   works, its still picture is sent, which can be saved under the same place.
 - A post that Telegram refuses, or whose topic or topic's first message it refuses, is left out with the reason in

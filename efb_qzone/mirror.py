@@ -14,6 +14,7 @@ import time
 import urllib.request
 from base64 import b64encode
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
@@ -42,6 +43,7 @@ START_DELAY = 60  # let ETM and the QQ client finish starting
 PAGE_DELAY = 10  # seconds between the pages of one pass; the feed is read with the user's own QQ login
 SEND_INTERVAL = 4  # seconds between messages; Telegram allows about 20 a minute in one group
 AHEAD = 100  # a bot sends only posts from among this many oldest ones, so that the bots stay close in time
+FETCHES = 4  # saved files of one post fetched at the same time
 LATE = 3600  # seconds; a post sent later than this after it was posted starts with its time
 IDLE_DELAY = 30
 ERROR_DELAY = 60
@@ -166,6 +168,7 @@ class Mirror:
         pool = self.bot_manager.bot_pool
         self.bots = [self.main, *(Bot(each.bot_id, each.bot, each) for each in (pool.bots if pool else []))]
         self.choosing = threading.Lock()  # held while a bot picks its next post
+        self.videos = threading.RLock()  # held while a post with videos is copied and sent: /tmp may be in memory
         self.stopped = threading.Event()
         self.refusals = 0
         self.tries = Counter()  # failed tries by post id, without those during an outage
@@ -542,27 +545,32 @@ class Mirror:
         key>-<media id>``, with the ending .jpg for a picture of any type and .mp4 for a video, and lies in a folder
         named by the first two characters. If the server does not answer, the error goes up: the post waits, and as it
         is no error of Telegram's, no try is counted."""
-        files = {}
-        for item in media if self.saved and post else []:
-            if item.kind == "video" and self.tries[post.id] >= MAX_TRIES:  # its upload may be what fails
-                continue
-            name = hashlib.sha256(post.key.encode()).hexdigest()
-            if answer := self.saved.open(f"{name}-{item.id}.{EXTENSIONS[item.kind]}"):
-                with answer:
-                    if (answer.length or 0) <= self.max_upload:
-                        files[item.id] = self.copy(bot, answer)
-        return files
+        if not (self.saved and post):
+            return {}
+        if self.tries[post.id] >= MAX_TRIES:  # the upload of a video may be what fails
+            media = [item for item in media if item.kind != "video"]
+        if any(item.kind == "video" for item in media):
+            bot.copies.enter_context(self.videos)  # released with the copies, once the post is sent
+        name = hashlib.sha256(post.key.encode()).hexdigest()
+        with ThreadPoolExecutor(FETCHES) as pool:
+            copies = pool.map(lambda item: self.copy(bot, f"{name}-{item.id}.{EXTENSIONS[item.kind]}"), media)
+            return {item.id: file for item, file in zip(media, copies) if file}
 
-    def copy(self, bot: Bot, answer: HTTPResponse) -> BinaryIO:
-        """A copy of the file in the server's answer. It has no name on the disk, so that nothing is left of it once it
-        is closed or the process is killed."""
-        file = bot.copies.enter_context(TemporaryFile())  # noqa: SIM115 - closed with bot.copies
-        while data := answer.read(1024 * 1024):
-            if self.stopped.is_set():
-                raise Stopped
-            file.write(data)
-        if answer.length:  # announced, but not read
-            raise ValueError("not a whole file")
+    def copy(self, bot: Bot, name: str) -> BinaryIO | None:
+        """A copy of the saved file; None if there is none, or if it is too large to upload. It has no name on the disk,
+        so that nothing is left of it once it is closed or the process is killed."""
+        if (answer := self.saved.open(name)) is None:
+            return None
+        with answer:
+            if (answer.length or 0) > self.max_upload:
+                return None
+            file = bot.copies.enter_context(TemporaryFile())  # noqa: SIM115 - closed with bot.copies
+            while data := answer.read(1024 * 1024):
+                if self.stopped.is_set():
+                    raise Stopped
+                file.write(data)
+            if answer.length:  # announced, but not read
+                raise ValueError("not a whole file")
         file.seek(0)
         return file
 
