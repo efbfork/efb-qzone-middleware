@@ -9,6 +9,7 @@ import logging
 import threading
 import time
 import urllib.request
+from contextlib import ExitStack
 from functools import partial
 from io import BytesIO
 from pathlib import Path
@@ -35,7 +36,7 @@ ERROR_DELAY = 60
 FEED_TIMEOUT = 90
 STOP_WAIT = 300  # seconds; EFB's stop waits at most this long for the call to Telegram under way
 MAX_REFUSALS = 5  # refused or failed reads of one saved page in a row before it is given up
-MAX_MEDIA = 50 * 1024 * 1024  # bytes; larger pictures or videos are left out
+MAX_DOWNLOAD = 50 * 1024 * 1024  # bytes; larger pictures or videos are not downloaded, as they are kept in memory
 TOPIC_NAME_LIMIT = 128
 EXTENSIONS = {"photo": "jpg", "video": "mp4"}
 MIME_TYPES = {"photo": "image/", "video": "video/"}
@@ -53,8 +54,8 @@ def fetch(url: str) -> tuple[bytes, str]:
     """The file and its type. urllib rather than httpx, which logs every URL it fetches."""
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(request, timeout=60) as response:
-        data = response.read(MAX_MEDIA + 1)
-        if response.status != 200 or response.length or not 0 < len(data) <= MAX_MEDIA:
+        data = response.read(MAX_DOWNLOAD + 1)
+        if response.status != 200 or response.length or not 0 < len(data) <= MAX_DOWNLOAD:
             raise ValueError("not a whole file")  # length: announced, but not read
         return data, response.headers.get_content_type()
 
@@ -111,6 +112,11 @@ class Mirror:
     @property
     def qq(self):
         return self._qq or coordinator.slaves[QQ_CHANNEL].QQClient
+
+    @property
+    def max_upload(self) -> int:
+        """The bytes a message may upload: a local Bot API server takes 2000 MB, Telegram's own takes 50 MB."""
+        return (2000 if self.bot_manager._local_mode else 50) * 1024 * 1024
 
     def run(self) -> None:
         if self.stopped.wait(START_DELAY):
@@ -389,15 +395,15 @@ class Mirror:
             return f"https://t.me/c/{chat[4:]}/{message.master_msg_id.split('.', 1)[1]}", name
         return None
 
-    def saved_videos(self, post_id: int | None, media: list[Media]) -> dict[str, bytes]:
+    def saved_videos(self, post_id: int | None, media: list[Media]) -> dict[str, bytes | Path]:
         """The post's videos found in the folder of saved videos, by media id. The file of a post's only video is
         ``<post id>.mp4``; those of several are ``<post id>-<n>.mp4``, in the order of ``media``, from 1."""
         videos = [item for item in media if item.kind == "video"]
         files = {}
         for number, item in enumerate(videos if self.saved else [], 1):
             path = self.saved / (f"{post_id}.mp4" if len(videos) == 1 else f"{post_id}-{number}.mp4")
-            if path.exists() and 0 < path.stat().st_size <= MAX_MEDIA:
-                files[item.id] = path.read_bytes()
+            if path.exists() and 0 < path.stat().st_size <= self.max_upload:
+                files[item.id] = path
         return files
 
     def send_rich(
@@ -454,30 +460,36 @@ class Mirror:
         return self._send(thread_id, plain, [], {}, edit)
 
     def _send(
-        self, thread_id: int | None, html: str, media: list[Media], files: dict[str, bytes], edit: int | None
+        self, thread_id: int | None, html: str, media: list[Media], files: dict[str, bytes | Path], edit: int | None
     ) -> int:
         """One sendRichMessage call, or editMessageText for ``edit``. ETM queues no such call, so the main bot makes
         it directly, paced here. Media with a file in ``files`` are uploaded, the others go as URLs."""
-        if sum(map(len, files.values())) > MAX_MEDIA:  # Telegram's answer would look like a network error
+        size = sum(file.stat().st_size if isinstance(file, Path) else len(file) for file in files.values())
+        if size > self.max_upload:  # Telegram's answer would look like a network error
             raise BadRequest("Files too large to upload")
         rich: dict = {"html": html}
-        uploads = {}
+        uploads, opened = {}, ExitStack()
         if media:
             rich["media"] = []
             for item in media:
                 source = item.url
-                if item.id in files:  # uploaded as a part of the request named after the media
-                    uploads[item.id] = InputFile(files[item.id], filename=f"{item.id}.{EXTENSIONS[item.kind]}")
+                if file := files.get(item.id):  # uploaded as a part of the request named after the media
+                    if isinstance(file, Path):  # read while it is uploaded, not kept in memory
+                        file = opened.enter_context(file.open("rb"))
+                    name = f"{item.id}.{EXTENSIONS[item.kind]}"
+                    uploads[item.id] = InputFile(file, filename=name, read_file_handle=False)
                     source = f"attach://{item.id}"
                 rich["media"].append({"id": item.id, "media": {"type": item.kind, "media": source}})
-        self.pace()
         where = {"message_id": edit} if edit else {"message_thread_id": thread_id}
-        message = self.bot_manager._bot.do_api_request(
-            "editMessageText" if edit else "sendRichMessage",
-            api_kwargs={"chat_id": self.chat, **where, "rich_message": rich, **uploads},
-            read_timeout=120,
-            write_timeout=120,
-        )
+        timeout = self.bot_manager.file_transfer_timeout(120, size)
+        with opened:
+            self.pace()
+            message = self.bot_manager._bot.do_api_request(
+                "editMessageText" if edit else "sendRichMessage",
+                api_kwargs={"chat_id": self.chat, **where, "rich_message": rich, **uploads},
+                read_timeout=timeout,
+                write_timeout=timeout,
+            )
         return message["message_id"]
 
     def pace(self) -> None:

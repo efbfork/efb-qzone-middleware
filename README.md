@@ -30,8 +30,9 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
 - QQ's links to videos expire 6 hours after the feed is read. A video saved in the folder `media` next to
   `config.yaml` is uploaded instead of using its link, for new messages and for edits. The file is named after the
   post's `id` in `qzone_post`: `<id>.mp4`, or `<id>-1.mp4`, `<id>-2.mp4` and so on when there are several: first the
-  post's own video, then those among its pictures in the feed's order, then the same for the original it reposts. The
-  plugin does not save videos there itself.
+  post's own video, then those among its pictures in the feed's order, then the same for the original it reposts. One
+  message can upload 2000 MB if ETM sends through a local Bot API server (its flag `local_tdlib_api`), else 50 MB. The
+  plugin does not save videos there itself, and what it downloads for a message it keeps in memory, up to 50 MB a file.
 - A picture that holds a video is sent as that video, from the saved file or else downloaded from its link. If neither
   works, its still picture is sent.
 - When EFB stops, the plugin starts no more calls to Telegram and waits for the one under way, so that its result is

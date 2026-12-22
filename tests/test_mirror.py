@@ -19,6 +19,7 @@ from urllib.error import HTTPError
 
 import pytest
 from efb_telegram_master.db import ChatAssoc, MsgLog, SlaveChatInfo, TopicAssoc, database
+from efb_telegram_master.transfer_timeout import transfer_timeout
 from ehforwarderbot import __main__ as efb
 from ehforwarderbot import coordinator, utils
 from ehforwarderbot.channel import MasterChannel
@@ -108,6 +109,7 @@ class FakeBot:
 
     def __init__(self):
         self._bot = self
+        self._local_mode = False  # whether it sends through a local Bot API server
         self.ids = itertools.count(1000)
         self.log: list[tuple] = []
         self.crash_at: int | None = None
@@ -117,6 +119,9 @@ class FakeBot:
     @property
     def sends(self) -> list[tuple]:
         return [entry for entry in self.log if entry[0] == "send"]
+
+    def file_transfer_timeout(self, base, size):
+        return transfer_timeout(base, size, 10)
 
     def create_forum_topic(self, chat_id, name):
         thread = next(self.ids)
@@ -137,6 +142,10 @@ class FakeBot:
         if self.refuse_urls and any(item["media"]["media"].startswith("https://") for item in rich.get("media", [])):
             raise BadRequest("Rich_message_photo_no_media_found")
         files = {key: value for key, value in api_kwargs.items() if isinstance(value, InputFile)}
+        for file in files.values():
+            if not isinstance(file.input_file_content, bytes):  # an open file, read by the upload
+                file.input_file_content = file.input_file_content.read()
+        self.timeouts = (read_timeout, write_timeout)
         if endpoint == "editMessageText":
             self.log.append(("edit", api_kwargs["message_id"], rich, files))
             return {"message_id": api_kwargs["message_id"]}
@@ -561,7 +570,7 @@ def test_videos_among_the_pictures_are_sent_as_videos_or_else_as_their_still_pic
         row("s4", 10001, "昵称A", 4, original=quoted(7)),
     ]
     answer_downloads(monkeypatch, {"https://photovideo.photo.qq.com/6.f20.mp4": ("video/mp4", b"linked", 6)})
-    monkeypatch.setattr(mirror_module, "MAX_MEDIA", 10)
+    monkeypatch.setattr(Mirror, "max_upload", 10, raising=False)
     bot = FakeBot()
     mirror = Mirror(CHAT, 600, bot, FakeQQ({"": (rows[::-1], "")}), saved=tmp_path)
     assert not mirror.fetch_page()
@@ -630,3 +639,24 @@ def test_efb_stops_after_the_message_under_way_is_saved(etm, monkeypatch, tmp_pa
     drain(Mirror(CHAT, 600, bot, qq))  # after the restart
     assert sent_texts(bot) == ["A 的第一条"] * (1 if answered else 2) + ["A 的第二条"]
     assert len(bot.sends) == (3 if answered else 4)
+
+
+@pytest.mark.parametrize("local", [True, False], ids=["local", "Telegram's own"])
+def test_a_saved_video_of_more_than_50_mb_is_sent_through_a_local_bot_api_server(etm, monkeypatch, tmp_path, local):
+    answer_downloads(monkeypatch, {})  # the link has expired
+    video = {"videourl": "https://photovideo.photo.qq.com/v.f20.mp4"}
+    bot = FakeBot()
+    bot.refuse_urls, bot._local_mode = True, local
+    mirror = Mirror(
+        CHAT, 600, bot, FakeQQ({"": ([row("v1", 10001, "昵称A", 1, "大视频", video=video)], "")}), saved=tmp_path
+    )
+    assert not mirror.fetch_page()
+    size = 51 * 1024 * 1024
+    with (tmp_path / f"{QzonePost.get().id}.mp4").open("wb") as file:
+        file.truncate(size)
+    drain(mirror)
+
+    _, _, _, rich, files = bot.sends[-1]
+    assert [len(file.input_file_content) for file in files.values()] == ([size] if local else [])
+    assert ("无法加载" in rich["html"]) == (not local)
+    assert bot.timeouts == (bot.file_transfer_timeout(120, size if local else 0),) * 2
