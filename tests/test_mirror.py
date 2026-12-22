@@ -114,6 +114,7 @@ class FakeBot:
         self.log: list[tuple] = []
         self.crash_at: int | None = None
         self.refuse_urls = False
+        self.refuse_names: set[str] = set()
         self.pin_errors: list[Exception] = []
 
     @property
@@ -123,12 +124,19 @@ class FakeBot:
     def file_transfer_timeout(self, base, size):
         return transfer_timeout(base, size, 10)
 
+    def check_name(self, name):
+        if name in self.refuse_names:
+            self.log.append(("refused", None, name))
+            raise BadRequest("Bad Request: name must be non-empty")
+
     def create_forum_topic(self, chat_id, name):
+        self.check_name(name)
         thread = next(self.ids)
         self.log.append(("topic", thread, name))
         return SimpleNamespace(message_thread_id=thread)
 
     def edit_forum_topic(self, chat_id, message_thread_id, name):
+        self.check_name(name)
         self.log.append(("rename", message_thread_id, name))
 
     def pin_chat_message(self, chat_id, message_id, disable_notification):
@@ -335,6 +343,32 @@ def test_a_pin_that_times_out_is_tried_again_before_the_post(etm):
     assert "A 的第一条" in post[3]["html"]
 
 
+def test_a_topic_has_the_qq_number_as_its_name_if_telegram_refuses_the_nickname(etm):
+    blank = "\u200b"  # not removed by strip()
+    qq = FakeQQ({"": ([A0, row("d1", 10004, blank, 1, "D 的第一条")], "")})
+    bot = FakeBot()
+    bot.refuse_names = {blank}
+    drain(Mirror(CHAT, 600, bot, qq))
+    later = [row("d2", 10004, blank, 60, "D 的第二条")]
+    later += [row(f"a{n}", 10001, blank, 60 + n, f"A 改名后第 {n} 条") for n in (1, 2)]  # changes to such a nickname
+    qq.pages = {"": ([*later[::-1], A0], "")}
+    drain(Mirror(CHAT, 600, bot, qq))  # after a restart
+
+    def names():
+        return [(entry[0], entry[2]) for entry in bot.log if entry[0] in ("topic", "rename", "refused")]
+
+    created = [("refused", blank), ("topic", "10004"), ("topic", "昵称A")]
+    renamed = [("refused", blank), ("rename", "10001")]
+    assert names() == created + renamed  # each refused once, not again with every later post
+    assert "<h3>10004</h3>" in bot.sends[0][3]["html"]
+    assert len(bot.sends) == 2 + 5 and not QzonePost.select().where(QzonePost.message_id.is_null()).exists()
+
+    qq.pages = {"": ([row("d3", 10004, "昵称D", 70, "D 的第三条"), later[-1]], "")}
+    drain(Mirror(CHAT, 600, bot, qq))
+    assert names() == created + renamed + [("rename", "昵称D")]
+    assert [author.name for author in QzoneAuthor.select().order_by(QzoneAuthor.uin)] == ["10001", "昵称D"]
+
+
 def test_repost_quotes_the_original_with_its_author_and_faces():
     original = {
         "cell_comm": {"appid": 311, "subid": 0, "time": 40, "ugckey": "10002_311_orig_"},
@@ -484,6 +518,7 @@ def test_messages_of_history_posts_sent_by_an_older_version_are_edited_once_afte
     for message_id, post in enumerate((old, pictured, live), 1):  # sent by the older version, which had no column
         QzonePost.update(message_id=message_id).where(QzonePost.key == post["comm"]["ugckey"]).execute()
     database.execute_sql("ALTER TABLE qzone_post DROP COLUMN dated")
+    database.execute_sql("ALTER TABLE qzone_author DROP COLUMN refused")  # nor this one
 
     monkeypatch.setattr(mirror_module, "START_DELAY", 0)
     answer_downloads(monkeypatch, {})

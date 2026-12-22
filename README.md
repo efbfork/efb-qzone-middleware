@@ -20,10 +20,11 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   else in their place. The message is left as it is when QQ does not give one of them, answers with another type of
   file, or gives a picture of another size than the feed says (compared only for signed `m.qpic.cn` links, where the
   feed's size is exact).
-- Each poster gets a topic named after their nickname, created with their first post. The topic's first message is
-  pinned. It shows their avatar, nickname, QQ number and a link to the bridged chat with them (for a linked group
-  without topics, to their newest message there), or says that there is none. When the nickname changes, the topic is
-  renamed and its first message edited to match.
+- Each poster gets a topic, created with their first post. Its name is their nickname, or their QQ number if Telegram
+  refuses the nickname (for example one of invisible characters). The topic's first message is pinned. It shows their
+  avatar, nickname, QQ number and a link to the bridged chat with them (for a linked group without topics, to their
+  newest message there), or says that there is none. When the nickname changes, the topic is renamed and its first
+  message edited to match.
 - If Telegram cannot fetch a picture or video from QQ, the plugin downloads it and uploads it instead. A file that
   cannot be downloaded is left out, with a note in the message. If Telegram still refuses the message, it is sent as
   text only.
@@ -94,11 +95,12 @@ database.
 | Table | Holds |
 |---|---|
 | `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id` once it is posted, `error` if Telegram refused it or its message was not edited to show its time, `dated`: whether its message starts with its time (empty for messages sent by a version without this column) |
-| `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `intro_id`, the pinned first message, and `pinned` once Telegram has answered the pin |
+| `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `refused`: the nickname Telegram refused as the name, `intro_id`, the pinned first message, and `pinned` once Telegram has answered the pin |
 | `qzone_fetch` | One row: the saved `cursor` and `stop_at` of the read under way, and `backfilled` once the first full read is done |
 
-The plugin creates the tables on start if they are missing (and adds `dated` to an older `qzone_post`), and sends
-again the posts Telegram refused as empty (`error` is `Rich_message_content_required`). With EFB stopped you can:
+The plugin creates the tables on start if they are missing (and adds the columns `dated` and `refused` to older ones),
+and sends again the posts Telegram refused as empty (`error` is `Rich_message_content_required`). With EFB stopped you
+can:
 
 - send the posts Telegram refused again: `UPDATE qzone_post SET error = NULL WHERE message_id IS NULL;`
 - end the first full read where it is: `UPDATE qzone_fetch SET backfilled = TRUE, cursor = NULL, stop_at = NULL;`

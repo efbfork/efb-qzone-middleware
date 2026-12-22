@@ -318,19 +318,17 @@ class Mirror:
 
     def topic(self, uin: int, nickname: str | None) -> int:
         """The poster's topic: created with a pinned first message on their first post. When they rename, the topic
-        and that message take the new name."""
+        and that message take the new name. The name is their QQ number if Telegram refuses the nickname."""
         name = topic_name(nickname, uin)
         with connection_scope(database):
             author = QzoneAuthor.get_or_none(QzoneAuthor.uin == uin)
         if author is None:
-            self.pace()
-            topic = self.bot_manager.create_forum_topic(chat_id=self.chat, name=name)
-            with connection_scope(database):
-                author = QzoneAuthor.create(uin=uin, name=name, thread_id=topic.message_thread_id)
-        elif author.name != name:
+            author = self.create_topic(uin, name)
+        elif name not in (author.name, author.refused):
             self.rename(author, name)
         if author.intro_id is None:
-            author.intro_id = self.send_rich(author.thread_id, partial(render_intro, uin, name, self.chat_link(uin)))
+            build = partial(render_intro, uin, author.name, self.chat_link(uin))
+            author.intro_id = self.send_rich(author.thread_id, build)
             with connection_scope(database):
                 author.save()
         if not author.pinned:  # a timeout or network error goes up: the post waits and the pin is tried again
@@ -346,14 +344,30 @@ class Mirror:
                 author.save()
         return author.thread_id
 
-    def rename(self, author: QzoneAuthor, name: str) -> None:
-        """Rename the poster's topic and edit its first message to show the new name."""
+    def create_topic(self, uin: int, name: str, refused: str | None = None) -> QzoneAuthor:
+        """Create the poster's topic, named by their QQ number if Telegram refuses ``name``."""
+        self.pace()
+        try:
+            topic = self.bot_manager.create_forum_topic(chat_id=self.chat, name=name)
+        except BadRequest as error:
+            if name == str(uin):
+                raise
+            log.warning("QQ Zone topic for %s could not have their nickname as its name: %s", uin, error)
+            return self.create_topic(uin, str(uin), refused=name)
+        with connection_scope(database):
+            return QzoneAuthor.create(uin=uin, name=name, refused=refused, thread_id=topic.message_thread_id)
+
+    def rename(self, author: QzoneAuthor, name: str, refused: str | None = None) -> None:
+        """Rename the poster's topic, to their QQ number if Telegram refuses ``name``, and edit its first message to
+        show the new name."""
         try:
             self.pace()
             self.bot_manager.edit_forum_topic(chat_id=self.chat, message_thread_id=author.thread_id, name=name)
         except BadRequest as error:  # a timeout or network error goes up: the post waits and the rename is tried again
             if "Topic_not_modified" not in str(error):
                 log.warning("QQ Zone topic %s could not be renamed: %s", author.thread_id, error)
+                if name != str(author.uin):
+                    self.rename(author, str(author.uin), refused=name)
                 return
         if author.intro_id is not None:  # a timeout or network error goes up: the post waits and this is tried again
             build = partial(render_intro, author.uin, name, self.chat_link(author.uin))
@@ -362,7 +376,7 @@ class Mirror:
             except BadRequest as error:  # Telegram will not edit it, e.g. it was deleted: only the topic is renamed
                 log.warning("QQ Zone topic %s: its first message could not be edited: %s", author.thread_id, error)
         with connection_scope(database):
-            author.name = name
+            author.name, author.refused = name, refused
             author.save()
 
     @staticmethod
