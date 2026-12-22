@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import re
 from dataclasses import dataclass
@@ -12,6 +13,8 @@ from pathlib import Path
 FACES: dict[str, list[str]] = json.loads(Path(__file__).with_name("qzone_faces.json").read_text("utf-8"))
 TOKEN_RE = re.compile(r"\[em\]e(?P<code>\d+)\[/em\]|@\{uin:\d+,nick:(?P<nick>[^}]*)\}")
 AUTHOR_RE = re.compile(r"qzone\.qq\.com/(\d+)/")
+LINK_RE = re.compile(r"https?://(user\.qzone\.qq\.com/\d+/(?:mood|blog|photo)/[0-9A-Za-z]+)")
+BEIJING = datetime.timezone(datetime.timedelta(hours=8))
 LONG_QUOTE = 300  # characters; a longer original is quoted collapsed
 
 
@@ -20,6 +23,7 @@ class Media:
     id: str  # names the media in the HTML and in the request
     kind: str  # "photo" or "video"
     url: str
+    size: tuple[int, int] = (0, 0)  # a picture's width and height in the feed; 0 when the feed does not know them
 
     def tag(self) -> str:
         if self.kind == "photo":
@@ -62,9 +66,10 @@ def photos(picdata, prefix: str) -> list[Media]:
     items = []
     for photo in picdata or []:
         sizes = photo.get("photourl") or {}
-        url = (sizes.get("1") or sizes.get("0") or {}).get("url")  # "1" is full size on m.qpic.cn
-        if url:
-            items.append(Media(f"{prefix}{len(items)}", "photo", url))
+        full = sizes.get("1") or sizes.get("0") or {}  # "1" is full size on m.qpic.cn
+        if url := full.get("url"):
+            size = (full.get("width") or 0, full.get("height") or 0)
+            items.append(Media(f"{prefix}{len(items)}", "photo", url, size))
     return items
 
 
@@ -75,14 +80,21 @@ def media_html(items: list[Media], dropped: frozenset[str]) -> str:
     return html + (f"<p><i>[{lost} 个图片或视频无法加载]</i></p>" if lost else "")
 
 
-def more_html(pic: dict | None) -> str:
-    """The feed gives at most 9 pictures; say so when the post has more."""
+def more_html(pic: dict | None, key: str | None) -> str:
+    """The feed gives at most 9 pictures; say so when the post has more, with a link to the post in QQ Zone (for an
+    album upload, to the album) made from ``key``, the row's like key for it."""
     shown, total = len((pic or {}).get("picdata") or []), (pic or {}).get("uploadnum") or 0
-    return f"<p><i>共 {total} 张照片，动态里只有前 {shown} 张</i></p>" if total > shown else ""
+    if total <= shown:
+        return ""
+    # A post's or blog's key is its address; an album upload's is .../batchphoto/<album>/<upload>
+    link = LINK_RE.fullmatch(re.sub(r"/batchphoto/([^/]+)/.+", r"/photo/\1", key or ""))
+    more = f' <a href="https://{link[1]}">查看原动态</a>' if link else ""
+    return f"<p><i>共 {total} 张照片，动态里只有前 {shown} 张</i>{more}</p>"
 
 
-def render(post: dict, faces: dict, dropped: frozenset[str] = frozenset(), plain: bool = False):
-    """The HTML and its media for one feed row; ``dropped`` media show as a note, ``plain`` drops custom emoji."""
+def render(post: dict, faces: dict, dated: bool = False, dropped: frozenset[str] = frozenset(), plain: bool = False):
+    """The HTML and its media for one feed row; ``dated`` starts it with the post's time, ``dropped`` media show as a
+    note, ``plain`` drops custom emoji."""
     blocks: list[str] = []
     media: list[Media] = []
 
@@ -90,6 +102,7 @@ def render(post: dict, faces: dict, dropped: frozenset[str] = frozenset(), plain
         media.extend(items)
         blocks.append(media_html(items, dropped))
 
+    comm = post.get("comm") or {}
     if remark := (post.get("remark") or {}).get("remark"):  # album uploads: "上传了1张照片到相册《…》"
         blocks.append(f"<p><i>{escape(remark)}</i></p>")
     if text := (post.get("summary") or {}).get("summary"):
@@ -106,23 +119,31 @@ def render(post: dict, faces: dict, dropped: frozenset[str] = frozenset(), plain
         photos((post.get("pic") or {}).get("picdata"), "p")
         + ([Media("v0", "video", video["videourl"])] if video.get("videourl") else [])
     )
-    blocks.append(more_html(post.get("pic")))
+    blocks.append(more_html(post.get("pic"), comm.get("curlikekey")))
 
     original = post.get("original") or {}
-    if "cell_summary" in original or "cell_pic" in original:  # a repost: quote the original and its author
+    if original.keys() & {"cell_summary", "cell_pic", "cell_video", "cell_userinfo"}:  # a repost: quote the original
         quote = ((original.get("cell_summary") or {}).get("summary") or "").removeprefix("：")
         author = ((original.get("cell_userinfo") or {}).get("user") or {}).get("nickname")
-        if not author and (match := AUTHOR_RE.search((post.get("comm") or {}).get("orglikekey") or "")):
+        if not author and (match := AUTHOR_RE.search(comm.get("orglikekey") or "")):
             author = f"QQ {match[1]}"  # the original is not shown in the feed; only its author's number is
         cite = f"<cite>{escape(author)}</cite>" if author else ""
         tag = "blockquote expandable" if len(quote) > LONG_QUOTE else "blockquote"
-        body = text_html(quote, faces, plain) if quote.strip() else "[图片]"  # Telegram refuses a quote without text
+        pictures = photos((original.get("cell_pic") or {}).get("picdata"), "o")
+        video = (original.get("cell_video") or {}).get("videourl")
+        if quote.strip():
+            body = text_html(quote, faces, plain)
+        else:  # Telegram refuses a quote without text
+            body = "[图片]" if pictures else "[视频]" if video else "[原动态没有可以显示的内容]"
         blocks.append(f"<{tag}>{body}{cite}</blockquote>")
-        add_media(photos((original.get("cell_pic") or {}).get("picdata"), "o"))
-        blocks.append(more_html(original.get("cell_pic")))
+        add_media(pictures + ([Media("ov0", "video", video)] if video else []))
+        blocks.append(more_html(original.get("cell_pic"), comm.get("orglikekey")))
 
-    html = "".join(blocks)
-    return html or "<p><i>[这条动态没有可以显示的内容]</i></p>", media
+    html = "".join(blocks) or "<p><i>[这条动态没有可以显示的内容]</i></p>"
+    if dated:
+        when = datetime.datetime.fromtimestamp(comm["time"], BEIJING)
+        html = f"<p><code>{when:%Y-%m-%d %H:%M:%S}</code></p>{html}"
+    return html, media
 
 
 def render_intro(

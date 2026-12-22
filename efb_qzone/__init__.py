@@ -35,7 +35,7 @@ class QzoneMirrorMiddleware(Middleware):
         if not config.get("enabled", True) or not config.get("chat"):
             log.info("QQ Zone mirror: turned off or no chat in %s; staying idle", path)
             return
-        self.mirror = Mirror(int(config["chat"]), int(config.get("poll_interval", 600)))
+        self.mirror = Mirror(int(config["chat"]), int(config.get("poll_interval", 600)), saved=path.parent / "media")
         threading.Thread(target=self.mirror.run, name="qzone mirror", daemon=True).start()
 
     def process_message(self, message: Message) -> Message | None:

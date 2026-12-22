@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from efb_telegram_master.db import BaseModel, database
+from efb_telegram_master.db_runtime import current_schema
 from peewee import AutoField, BigIntegerField, BooleanField, IntegerField, TextField
+from playhouse.migrate import SchemaMigrator, migrate
 
 
 class QzonePost(BaseModel):
@@ -15,7 +17,8 @@ class QzonePost(BaseModel):
     time = BigIntegerField()  # comm.time, Unix seconds
     raw = TextField()  # the row's JSON
     message_id = BigIntegerField(null=True)  # the Telegram message, once sent
-    error = TextField(null=True)  # why Telegram refused it, if it did
+    error = TextField(null=True)  # why Telegram refused it; once sent, why its message was not edited to show its time
+    dated = BooleanField(null=True)  # the message starts with the post's time; None: not sent, or by an older version
 
     class Meta:
         table_name = "qzone_post"
@@ -48,4 +51,7 @@ class QzoneFetch(BaseModel):
 
 def create_tables() -> None:
     database.create_tables([QzonePost, QzoneAuthor, QzoneFetch], safe=True)
+    columns = {column.name for column in database.get_columns("qzone_post", schema=current_schema(database.obj))}
+    if "dated" not in columns:  # a table made by a version without it
+        migrate(SchemaMigrator.from_database(database.obj).add_column("qzone_post", "dated", QzonePost.dated))
     QzoneFetch.get_or_create(id=1)

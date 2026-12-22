@@ -10,16 +10,19 @@ import threading
 import time
 import urllib.request
 from functools import partial
+from io import BytesIO
+from pathlib import Path
 
 from efb_telegram_master.db import ChatAssoc, MsgLog, SlaveChatInfo, TopicAssoc, database
 from efb_telegram_master.db_runtime import connection_scope
 from ehforwarderbot import coordinator
 from peewee import fn
+from PIL import Image
 from telegram import InputFile
 from telegram.error import BadRequest, RetryAfter
 
 from .models import QzoneAuthor, QzoneFetch, QzonePost, create_tables
-from .render import render, render_intro
+from .render import Media, render, render_intro
 
 log = logging.getLogger(__name__)
 
@@ -34,18 +37,51 @@ MAX_REFUSALS = 5  # refused or failed reads of one saved page in a row before it
 MAX_MEDIA = 50 * 1024 * 1024  # bytes; larger pictures or videos are left out
 TOPIC_NAME_LIMIT = 128
 EXTENSIONS = {"photo": "jpg", "video": "mp4"}
+MIME_TYPES = {"photo": "image/", "video": "video/"}
+
+
+class Unconfirmed(Exception):
+    """QQ may no longer give the picture or video that a sent message shows."""
+
+
+def fetch(url: str) -> tuple[bytes, str]:
+    """The file and its type. urllib rather than httpx, which logs every URL it fetches."""
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        data = response.read(MAX_MEDIA + 1)
+        if response.status != 200 or response.length or not 0 < len(data) <= MAX_MEDIA:
+            raise ValueError("not a whole file")  # length: announced, but not read
+        return data, response.headers.get_content_type()
 
 
 def download(url: str) -> bytes | None:
-    """The file, or None. urllib rather than httpx, which logs every URL it fetches."""
     try:
-        request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(request, timeout=60) as response:
-            data = response.read(MAX_MEDIA + 1)
+        return fetch(url)[0]
     except Exception as error:  # noqa: BLE001 - a missing file becomes a note in the message
         log.info("QQ Zone media could not be downloaded (%s)", type(error).__name__)
         return None
-    return data if 0 < len(data) <= MAX_MEDIA else None
+
+
+def confirmed(item: Media) -> bytes:
+    """The picture or video, if QQ still gives the one from the feed: the answer has its type, and a picture with a
+    signed m.qpic.cn URL its exact size in the feed. The feed's sizes of other pictures are not exact."""
+    signed = "//m.qpic.cn/" in item.url and "dis_t=" in item.url
+    try:
+        data, mime = fetch(item.url)
+        size = Image.open(BytesIO(data)).size if signed and all(item.size) else item.size
+    except Exception as error:
+        raise Unconfirmed(f"{item.kind} not readable ({getattr(error, 'code', type(error).__name__)})") from error
+    if not mime.startswith(MIME_TYPES[item.kind]):
+        raise Unconfirmed(f"{item.kind} is now {mime}")
+    if size != item.size:
+        raise Unconfirmed(f"{item.kind} has another size now")
+    return data
+
+
+def history_end():
+    """The time of the first post stored. The first read starts at the newest post, so the posts it stores (the feed's
+    history) are no newer than this; later reads store the posts that came after."""
+    return QzonePost.select(QzonePost.time).order_by(QzonePost.id).limit(1)
 
 
 def topic_name(nickname: str | None, uin: int) -> str:
@@ -54,8 +90,9 @@ def topic_name(nickname: str | None, uin: int) -> str:
 
 
 class Mirror:
-    def __init__(self, chat: int, poll_interval: int, bot_manager=None, qq=None):
+    def __init__(self, chat: int, poll_interval: int, bot_manager=None, qq=None, saved: Path | None = None):
         self.chat, self.poll_interval = chat, poll_interval
+        self.saved = saved  # the folder of saved videos
         self._bot_manager, self._qq = bot_manager, qq
         self.stopped = threading.Event()
         self.last_send = 0.0
@@ -189,7 +226,7 @@ class Mirror:
     def send_loop(self) -> None:
         while True:
             try:
-                delay = 0 if self.send_next() else IDLE_DELAY
+                delay = 0 if self.send_next() or self.date_next() else IDLE_DELAY
             except RetryAfter as error:
                 retry = error.retry_after
                 delay = retry.total_seconds() if isinstance(retry, datetime.timedelta) else float(retry)
@@ -213,17 +250,48 @@ class Mirror:
                 .order_by(QzonePost.time, QzonePost.id.desc())  # a page lists newest first
                 .first()
             )
+            history = history_end().scalar()
         if post is None:
             return False
+        post.dated = post.time <= history  # a post from the feed's history starts with its time
         row = json.loads(post.raw)
         thread = self.topic(post.uin, row["userinfo"]["user"].get("nickname"))
         try:
-            post.message_id = self.send_rich(thread, partial(render, row, self.qq.qq_face_map()))
+            build = partial(render, row, self.qq.qq_face_map(), post.dated)
+            post.message_id = self.send_rich(thread, build, post_id=post.id)
         except BadRequest as error:  # Telegram refuses this post for good: note why and go on
             log.warning("QQ Zone post %s was refused: %s", post.key, error)
             post.error = str(error)
         with connection_scope(database):
-            post.save(only=[QzonePost.message_id, QzonePost.error])
+            post.save(only=[QzonePost.message_id, QzonePost.error, QzonePost.dated])
+        return True
+
+    def date_next(self) -> bool:
+        """Edit the oldest message of a post from the feed's history sent by a version that did not start it with the
+        post's time, so that it does; False when there is none. Called only when no post can be sent: none is left, or
+        a read is under way and the posts wait for its end.
+
+        The edit sends the whole message again. If a picture or video is not confirmed to be the same still, or if
+        Telegram refuses the edit, the message stays as it is and ``error`` says why.
+        """
+        with connection_scope(database):
+            post = (
+                QzonePost.select()
+                .where(QzonePost.message_id.is_null(False), QzonePost.dated.is_null(), QzonePost.time <= history_end())
+                .order_by(QzonePost.message_id)
+                .first()
+            )
+        if post is None:
+            return False
+        build = partial(render, json.loads(post.raw), self.qq.qq_face_map(), True)
+        try:  # a timeout or network error goes up: the edit is tried again
+            self.send_rich(None, build, edit=post.message_id, post_id=post.id, whole=True)
+            post.dated = True
+        except (BadRequest, Unconfirmed) as error:
+            log.warning("QQ Zone post %s: its message was not edited to show its time: %s", post.key, error)
+            post.dated, post.error = False, f"Not edited: {error}"
+        with connection_scope(database):
+            post.save(only=[QzonePost.dated, QzonePost.error])
         return True
 
     def topic(self, uin: int, nickname: str | None) -> int:
@@ -305,29 +373,44 @@ class Mirror:
             return f"https://t.me/c/{chat[4:]}/{message.master_msg_id.split('.', 1)[1]}", name
         return None
 
-    def send_rich(self, thread_id: int, build, edit: int | None = None) -> int:
+    def saved_videos(self, post_id: int | None, media: list[Media]) -> dict[str, bytes]:
+        """The post's videos found in the folder of saved videos, by media id. The file of a post's only video is
+        ``<post id>.mp4``; those of several are ``<post id>-<n>.mp4``, in the order of ``media``, from 1."""
+        videos = [item for item in media if item.kind == "video"]
+        files = {}
+        for number, item in enumerate(videos if self.saved else [], 1):
+            path = self.saved / (f"{post_id}.mp4" if len(videos) == 1 else f"{post_id}-{number}.mp4")
+            if path.exists() and 0 < path.stat().st_size <= MAX_MEDIA:
+                files[item.id] = path.read_bytes()
+        return files
+
+    def send_rich(
+        self, thread_id: int | None, build, edit: int | None = None, post_id: int | None = None, whole: bool = False
+    ) -> int:
         """Send ``build()`` as a rich message, or put it in place of the message ``edit``, and return its id.
 
-        Telegram fetches the media from their URLs. If it cannot, they are downloaded and uploaded, leaving out
-        those that cannot be downloaded; if Telegram still refuses, the message goes without media or custom emoji.
+        Saved videos of the post ``post_id`` are uploaded. Telegram fetches the other media from their URLs. If it
+        cannot, they are downloaded and uploaded, leaving out those that cannot be downloaded; if Telegram still
+        refuses, the message goes without media or custom emoji. With ``whole``, nothing is left out, and Telegram
+        gets no URLs but the files confirmed here: ``Unconfirmed`` or Telegram's refusal is raised instead.
         """
         html, media = build()
+        files = self.saved_videos(post_id, media)
+        if whole:
+            files |= {item.id: confirmed(item) for item in media if item.id not in files}
         try:
-            return self._send(thread_id, html, [(item.id, item.kind, item.url) for item in media], edit)
+            return self._send(thread_id, html, media, files, edit)
         except BadRequest as error:
             if edit and "not modified" in str(error):  # the same edit went through before, e.g. before a timeout
                 return edit
+            if whole:
+                raise
             refused = error
-        if media:
-            files = {item.id: data for item in media if (data := download(item.url))}
+        if len(files) < len(media):
+            files |= {item.id: data for item in media if item.id not in files and (data := download(item.url))}
             html, _ = build(dropped=frozenset(item.id for item in media if item.id not in files))
-            uploads = [
-                (item.id, item.kind, InputFile(files[item.id], filename=f"{item.id}.{EXTENSIONS[item.kind]}"))
-                for item in media
-                if item.id in files
-            ]
             try:
-                return self._send(thread_id, html, uploads, edit)
+                return self._send(thread_id, html, [item for item in media if item.id in files], files, edit)
             except BadRequest as error:
                 if edit and "not modified" in str(error):
                     return edit
@@ -338,24 +421,30 @@ class Mirror:
         log.info(
             "%s a QQ Zone message without media or custom emoji after: %s", "Editing" if edit else "Sending", refused
         )
-        return self._send(thread_id, plain, [], edit)
+        return self._send(thread_id, plain, [], {}, edit)
 
-    def _send(self, thread_id: int, html: str, media: list[tuple[str, str, str | InputFile]], edit: int | None) -> int:
+    def _send(
+        self, thread_id: int | None, html: str, media: list[Media], files: dict[str, bytes], edit: int | None
+    ) -> int:
         """One sendRichMessage call, or editMessageText for ``edit``. ETM queues no such call, so the main bot makes
-        it directly, paced here."""
+        it directly, paced here. Media with a file in ``files`` are uploaded, the others go as URLs."""
+        if sum(map(len, files.values())) > MAX_MEDIA:  # Telegram's answer would look like a network error
+            raise BadRequest("Files too large to upload")
         rich: dict = {"html": html}
-        files = {}
+        uploads = {}
         if media:
             rich["media"] = []
-            for key, kind, source in media:
-                if isinstance(source, InputFile):  # uploaded as a part of the request named after the media
-                    files[key], source = source, f"attach://{key}"
-                rich["media"].append({"id": key, "media": {"type": kind, "media": source}})
+            for item in media:
+                source = item.url
+                if item.id in files:  # uploaded as a part of the request named after the media
+                    uploads[item.id] = InputFile(files[item.id], filename=f"{item.id}.{EXTENSIONS[item.kind]}")
+                    source = f"attach://{item.id}"
+                rich["media"].append({"id": item.id, "media": {"type": item.kind, "media": source}})
         self.pace()
         where = {"message_id": edit} if edit else {"message_thread_id": thread_id}
         message = self.bot_manager._bot.do_api_request(
             "editMessageText" if edit else "sendRichMessage",
-            api_kwargs={"chat_id": self.chat, **where, "rich_message": rich, **files},
+            api_kwargs={"chat_id": self.chat, **where, "rich_message": rich, **uploads},
             read_timeout=120,
             write_timeout=120,
         )

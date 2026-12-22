@@ -5,13 +5,18 @@ Feed rows are synthetic and shaped like the real ones (field paths of the friend
 
 import asyncio
 import datetime
+import io
 import itertools
 import threading
+import urllib.request
+from http.client import HTTPResponse
 from types import SimpleNamespace
+from urllib.error import HTTPError
 
 import pytest
 from efb_telegram_master.db import ChatAssoc, MsgLog, SlaveChatInfo, TopicAssoc, database
 from peewee import SqliteDatabase
+from PIL import Image
 from telegram import InputFile
 from telegram.error import BadRequest, TimedOut
 
@@ -118,12 +123,12 @@ class FakeBot:
         rich = api_kwargs["rich_message"]
         if self.refuse_urls and any(item["media"]["media"].startswith("https://") for item in rich.get("media", [])):
             raise BadRequest("Rich_message_photo_no_media_found")
+        files = {key: value for key, value in api_kwargs.items() if isinstance(value, InputFile)}
         if endpoint == "editMessageText":
-            self.log.append(("edit", api_kwargs["message_id"], rich))
+            self.log.append(("edit", api_kwargs["message_id"], rich, files))
             return {"message_id": api_kwargs["message_id"]}
         if self.crash_at == len(self.sends):
             raise Crash
-        files = {key: value for key, value in api_kwargs.items() if isinstance(value, InputFile)}
         message_id = next(self.ids)
         self.log.append(("send", api_kwargs["message_thread_id"], message_id, rich, files))
         return {"message_id": message_id}
@@ -151,6 +156,27 @@ def etm(tmp_path, monkeypatch):
         MsgLog.create(master_msg_id=message, slave_origin_uid="milkice.qq private_10003", time=time, **sent)
     yield
     database.close()
+
+
+def answer_downloads(monkeypatch, answers: dict[str, tuple[str, bytes, int]]) -> None:
+    """Answer the plugin's downloads by URL with a type, a body and the length announced for it; refuse all others."""
+
+    def urlopen(request, timeout):
+        if request.full_url not in answers:
+            raise HTTPError(request.full_url, 403, "Forbidden", None, None)
+        mime, body, length = answers[request.full_url]
+        head = f"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {length}\r\n\r\n".encode()
+        response = HTTPResponse(SimpleNamespace(makefile=lambda mode: io.BytesIO(head + body)))
+        response.begin()
+        return response
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+
+def png(width: int, height: int) -> bytes:
+    file = io.BytesIO()
+    Image.new("RGB", (width, height)).save(file, "PNG")
+    return file.getvalue()
 
 
 def drain(mirror: Mirror) -> None:
@@ -303,7 +329,7 @@ def test_repost_quotes_the_original_with_its_author_and_faces():
         '<p>转发<tg-emoji emoji-id="5000">😢</tg-emoji> <b>＠被提及者</b>//：中间的话</p>'
         "<blockquote>原文😭[表情]<cite>原作者</cite></blockquote>"
         '<tg-collage><img src="tg://photo?id=o0"/><img src="tg://photo?id=o1"/></tg-collage>'
-        "<p><i>共 12 张照片，动态里只有前 2 张</i></p>"
+        '<p><i>共 12 张照片，动态里只有前 2 张</i> <a href="https://user.qzone.qq.com/10002/mood/orig">查看原动态</a></p>'
     )
     assert [(item.id, item.kind, item.url) for item in media] == [
         ("o0", "photo", "https://m.qpic.cn/psc?/A/P0/b&ek=1&s=1"),
@@ -315,6 +341,21 @@ def test_repost_quotes_the_original_with_its_author_and_faces():
     placeholder = row("r2", 10001, "昵称A", 70, original=hidden)
     placeholder["comm"]["orglikekey"] = "http://user.qzone.qq.com/10002/mood/x"
     assert render(placeholder, FACES)[0] == "<blockquote>不可见<cite>QQ 10002</cite></blockquote>"
+
+
+def test_a_repost_of_an_original_without_text_or_pictures_shows_its_author_and_video():
+    author_only = {
+        "cell_comm": {"appid": 311, "subid": 0, "time": 40},
+        "cell_id": {"cellid": "orig"},
+        "cell_userinfo": {"user": {"uin": 10002, "nickname": "原作者"}},
+    }
+    assert render(row("r4", 10001, "昵称A", 60, original=author_only), FACES)[0] == (
+        "<blockquote>[原动态没有可以显示的内容]<cite>原作者</cite></blockquote>"
+    )
+    video = author_only | {"cell_video": {"videourl": "https://photovideo.photo.qq.com/v.f20.mp4", "coverurl": {}}}
+    html, media = render(row("r5", 10001, "昵称A", 60, original=video), FACES)
+    assert html == '<blockquote>[视频]<cite>原作者</cite></blockquote><video src="tg://video?id=ov0"></video>'
+    assert [(item.id, item.kind, item.url) for item in media] == [("ov0", "video", video["cell_video"]["videourl"])]
 
 
 def test_a_repost_of_pictures_only_is_sent_with_its_author_and_pictures_also_if_refused_before(etm, monkeypatch):
@@ -338,7 +379,8 @@ def test_a_repost_of_pictures_only_is_sent_with_its_author_and_pictures_also_if_
     mirror.run()  # a start sends again the posts refused as empty, and no other
     drain(mirror)
 
-    assert [rich["html"] for _, _, _, rich, _ in bot.sends][1:] == [html]  # after the poster's first message
+    sent = [rich["html"] for _, _, _, rich, _ in bot.sends][1:]  # after the poster's first message
+    assert sent == ["<p><code>1970-01-01 08:01:00</code></p>" + html]
 
 
 def test_share_album_and_video_rows():
@@ -364,4 +406,129 @@ def test_media_telegram_cannot_fetch_are_uploaded_or_left_out(etm, monkeypatch):
     assert intro[3]["media"] == [{"id": "a0", "media": {"type": "photo", "media": "attach://a0"}}]
     assert post[3]["media"] == [{"id": "p0", "media": {"type": "photo", "media": "attach://p0"}}]
     assert list(post[4]) == ["p0"] and post[4]["p0"].filename == "p0.jpg"
-    assert post[3]["html"] == '<p>两张图</p><img src="tg://photo?id=p0"/><p><i>[1 个图片或视频无法加载]</i></p>'
+    assert post[3]["html"] == (
+        '<p><code>1970-01-01 08:00:01</code></p><p>两张图</p><img src="tg://photo?id=p0"/>'
+        "<p><i>[1 个图片或视频无法加载]</i></p>"
+    )
+
+
+def test_a_post_with_more_pictures_than_the_feed_links_to_it_in_qq_zone():
+    post = row("m2", 10001, "昵称A", 1, "十二张", 9)
+    post["pic"]["uploadnum"] = 12
+    post["comm"]["curlikekey"] = "http://user.qzone.qq.com/10001/mood/m2"
+    link = '<a href="https://user.qzone.qq.com/10001/mood/m2">查看原动态</a>'
+    assert render(post, {})[0].endswith(f"<p><i>共 12 张照片，动态里只有前 9 张</i> {link}</p>")
+
+    post["comm"]["curlikekey"] = "http://user.qzone.qq.com/10001/batchphoto/V1album/1700000000"  # an album upload
+    link = '<a href="https://user.qzone.qq.com/10001/photo/V1album">查看原动态</a>'
+    assert render(post, {})[0].endswith(f"<p><i>共 12 张照片，动态里只有前 9 张</i> {link}</p>")
+
+
+def test_posts_of_the_feeds_history_start_with_their_time_and_new_posts_do_not(etm):
+    qq = FakeQQ({"": ([A2, A0], "")})
+    bot = FakeBot()
+    mirror = Mirror(CHAT, 600, bot, qq)
+    assert not mirror.fetch_page()  # the first read
+    qq.pages = {"": ([B3, A2], "")}  # a later read finds B3
+    drain(mirror)
+
+    a0, a2, b3 = [rich["html"] for _, _, _, rich, _ in bot.sends if "<h3>" not in rich["html"]]
+    assert a0 == "<p><code>1970-01-01 08:00:50</code></p><p>A 的第一条</p>"  # Beijing time
+    assert a2.startswith("<p><code>1970-01-01 08:03:20</code></p><p>A 的第二条</p>")
+    assert b3 == "<p>B 的说说</p>"
+    assert not [entry for entry in bot.log if entry[0] == "edit"]
+
+
+def test_a_dated_post_with_nothing_to_show_keeps_its_note():
+    html = "<p><code>1970-01-01 08:00:01</code></p><p><i>[这条动态没有可以显示的内容]</i></p>"
+    assert render(row("e1", 10001, "昵称A", 1), {}, dated=True) == (html, [])
+
+
+def test_messages_of_history_posts_sent_by_an_older_version_are_edited_once_after_new_posts(etm, monkeypatch):
+    old, pictured = row("h1", 10001, "昵称A", 1700000000, "旧的"), row("h2", 10002, "昵称B", 1700000100, "旧图", 1)
+    live, new = row("l1", 10001, "昵称A", 1700000200, "新的"), row("n1", 10003, "昵称C", 1700000300, "升级后")
+    qq = FakeQQ({"": ([pictured, old], "")})
+    bot = FakeBot()
+    mirror = Mirror(CHAT, 600, bot, qq)
+    assert not mirror.fetch_page()  # the first read
+    qq.pages = {"": ([live, pictured], "")}
+    assert not mirror.fetch_page()  # a later read
+    for message_id, post in enumerate((old, pictured, live), 1):  # sent by the older version, which had no column
+        QzonePost.update(message_id=message_id).where(QzonePost.key == post["comm"]["ugckey"]).execute()
+    database.execute_sql("ALTER TABLE qzone_post DROP COLUMN dated")
+
+    monkeypatch.setattr(mirror_module, "START_DELAY", 0)
+    answer_downloads(monkeypatch, {})
+    bot.refuse_urls = True  # and the picture of h2 can no longer be had
+    mirror.fetch_loop = mirror.send_loop = lambda: None
+    mirror.run()
+    del mirror.send_loop
+    qq.pages = {"": ([new, live], "")}
+    assert not mirror.fetch_page()
+    mirror.stopped = SimpleNamespace(wait=lambda delay: delay > 0)  # the send loop runs until it has nothing to do
+    mirror.send_loop()
+
+    kinds = [entry[0] for entry in bot.log]
+    assert kinds == ["topic", "send", "pin", "send", "edit"]  # the new post first
+    assert bot.log[-1][1] == 1 and bot.log[-1][2] == {"html": "<p><code>2023-11-15 06:13:20</code></p><p>旧的</p>"}
+    assert [post.dated for post in QzonePost.select().order_by(QzonePost.time)] == [True, False, None, False]
+    assert not Mirror(CHAT, 600, bot, qq).date_next()  # a restart edits nothing again
+
+
+def test_an_edit_puts_only_the_same_pictures_into_a_sent_message(etm, monkeypatch):
+    signed, unsigned = "https://m.qpic.cn/psc?/A/{}/b&dis_t=1", "https://photonjmaz.photo.store.qq.com/psc?/A/{}/b"
+    same, other = png(40, 30), png(20, 20)
+    cases = {  # the picture's URL, what it gives now, and what is recorded
+        "same": (signed, ("image/png", same, len(same)), None),
+        "same-unsigned": (unsigned, ("image/png", other, len(other)), None),  # there the feed's size is not exact
+        "placeholder": (signed, ("image/png", other, len(other)), "Not edited: photo has another size now"),
+        "page": (unsigned, ("text/html", b"<html>", 6), "Not edited: photo is now text/html"),
+        "cut": (signed, ("image/png", same[:-9], len(same)), "Not edited: photo not readable (ValueError)"),
+        "refused": (signed, None, "Not edited: photo not readable (403)"),
+    }
+    rows, answers = [], {}
+    for time, (cell, (url, answer, _)) in enumerate(cases.items(), 1):
+        picture = {"photourl": {"1": {"url": url.format(cell), "width": 40, "height": 30}}}
+        rows.append(row(cell, 10001, "昵称A", time, cell, pic={"picdata": [picture], "uploadnum": 1}))
+        if answer:
+            answers[url.format(cell)] = answer
+    answer_downloads(monkeypatch, answers)
+    bot = FakeBot()
+    mirror = Mirror(CHAT, 600, bot, FakeQQ({"": (rows[::-1], "")}))
+    assert not mirror.fetch_page()
+    QzonePost.update(message_id=QzonePost.time).execute()  # sent by a version that did not start them with the time
+    while mirror.date_next():
+        pass
+
+    assert [entry[1] for entry in bot.log] == [1, 2]  # the messages edited
+    assert [files["p0"].input_file_content for *_, files in bot.log] == [same, other]  # Telegram gets what was checked
+    recorded = [(post.dated, post.error) for post in QzonePost.select().order_by(QzonePost.time)]
+    assert recorded == [(error is None, error) for _, _, error in cases.values()]
+
+
+def test_saved_videos_are_sent_and_put_into_messages_sent_without_them(etm, monkeypatch, tmp_path):
+    video = {"videourl": "https://photovideo.photo.qq.com/v.f20.mp4"}
+    original = {"cell_userinfo": {"user": {"uin": 10002, "nickname": "原作者"}}, "cell_video": video}
+    noted = row("v1", 10001, "昵称A", 1, "一个视频", video=video)
+    waiting = row("v2", 10001, "昵称A", 2, "两个视频", video=video, original=original)
+    answer_downloads(monkeypatch, {})  # the links have expired
+    bot = FakeBot()
+    bot.refuse_urls = True
+    mirror = Mirror(CHAT, 600, bot, FakeQQ({"": ([waiting, noted], "")}))
+    mirror.saved = tmp_path
+    assert not mirror.fetch_page()
+    ids = {post.time: post.id for post in QzonePost.select()}
+    QzonePost.update(message_id=7).where(QzonePost.id == ids[1]).execute()  # sent before, with a note for its video
+    for name, data in ((f"{ids[1]}", b"only"), (f"{ids[2]}-1", b"own"), (f"{ids[2]}-2", b"original")):
+        (tmp_path / f"{name}.mp4").write_bytes(data)
+    drain(mirror)
+    assert mirror.date_next() and not mirror.date_next()
+
+    _, _, _, rich, files = bot.sends[-1]
+    assert "无法加载" not in rich["html"]
+    assert {key: file.input_file_content for key, file in files.items()} == {"v0": b"own", "ov0": b"original"}
+    _, message_id, rich, files = bot.log[-1]
+    assert message_id == 7 and files["v0"].input_file_content == b"only"
+    assert rich["html"] == (
+        '<p><code>1970-01-01 08:00:01</code></p><p>一个视频</p><video src="tg://video?id=v0"></video>'
+    )
