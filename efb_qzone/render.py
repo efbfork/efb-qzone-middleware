@@ -101,9 +101,6 @@ def render(post: dict, faces: dict, dated: bool = False, dropped: frozenset[str]
         blocks.append(media_html(items, dropped))
 
     comm = post.get("comm") or {}
-    if dated:
-        when = datetime.datetime.fromtimestamp(comm["time"], BEIJING)
-        blocks.append(f"<p><code>{when:%Y-%m-%d %H:%M:%S}</code></p>")
     if remark := (post.get("remark") or {}).get("remark"):  # album uploads: "上传了1张照片到相册《…》"
         blocks.append(f"<p><i>{escape(remark)}</i></p>")
     if text := (post.get("summary") or {}).get("summary"):
@@ -140,8 +137,11 @@ def render(post: dict, faces: dict, dated: bool = False, dropped: frozenset[str]
         add_media(pictures + ([Media("ov0", "video", video)] if video else []))
         blocks.append(more_html(original.get("cell_pic"), comm.get("orglikekey")))
 
-    html = "".join(blocks)
-    return html or "<p><i>[这条动态没有可以显示的内容]</i></p>", media
+    html = "".join(blocks) or "<p><i>[这条动态没有可以显示的内容]</i></p>"
+    if dated:
+        when = datetime.datetime.fromtimestamp(comm["time"], BEIJING)
+        html = f"<p><code>{when:%Y-%m-%d %H:%M:%S}</code></p>{html}"
+    return html, media
 
 
 def render_intro(

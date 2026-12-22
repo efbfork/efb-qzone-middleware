@@ -413,6 +413,11 @@ def test_posts_of_the_feeds_history_start_with_their_time_and_new_posts_do_not(e
     assert not [entry for entry in bot.log if entry[0] == "edit"]
 
 
+def test_a_dated_post_with_nothing_to_show_keeps_its_note():
+    html = "<p><code>1970-01-01 08:00:01</code></p><p><i>[这条动态没有可以显示的内容]</i></p>"
+    assert render(row("e1", 10001, "昵称A", 1), {}, dated=True) == (html, [])
+
+
 def test_messages_of_history_posts_sent_by_an_older_version_are_edited_once_after_new_posts(etm, monkeypatch):
     old, pictured = row("h1", 10001, "昵称A", 1700000000, "旧的"), row("h2", 10002, "昵称B", 1700000100, "旧图", 1)
     live, new = row("l1", 10001, "昵称A", 1700000200, "新的"), row("n1", 10003, "昵称C", 1700000300, "升级后")
