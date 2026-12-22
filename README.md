@@ -29,15 +29,20 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
 - If Telegram cannot fetch a picture or video from QQ, the plugin downloads it and uploads it instead. A file that
   cannot be downloaded is left out, with a note in the message. If Telegram still refuses the message, it is sent as
   text only.
-- QQ's links to videos expire 6 hours after the feed is read. A picture or video saved in the folder `media` next to
-  `config.yaml` is uploaded instead of using its link, for new messages and for edits. The file is named
+- QQ's links to videos expire 6 hours after the feed is read. Pictures and videos can be saved in a folder on a WebDAV
+  server (`saved_url`, see [Configure](#configure)). A saved file is uploaded instead of using its link, for new messages
+  and for edits. If the server says that it does not have the file (404), the link is used. If it does not answer, or
+  answers with another error, the post waits and is tried again a minute later, for as long as that lasts.
+- A saved file is `<first two characters of the name>/<name>` in that folder. Its name is
   `<SHA-256 of the post's key, in hexadecimal>-<place>`, with the ending `.jpg` for a picture of any type and `.mp4` for
   a video. The place is `v0` for the post's own video, `p0`, `p1` and so on for its pictures in the feed's order, `c0`
-  for the picture of a shared link, and `ov0`, `o0`, `o1` and so on for the same in the original it reposts. If Telegram
-  refuses the files, their links are tried once before the message is sent as text only: a GIF of more than 10 MB, for
-  example, is accepted only by its link. One message can upload 2000 MB if ETM sends through a local Bot API server (its
-  flag `local_tdlib_api`), else 50 MB. The plugin does not save files there itself, and what it downloads for a message
-  it keeps in memory, up to 50 MB a file.
+  for the picture of a shared link, and `ov0`, `o0`, `o1` and so on for the same in the original it reposts. The plugin
+  does not save files there itself.
+- If Telegram refuses the saved files, their links are tried once before the message is sent as text only: a GIF of more
+  than 10 MB, for example, is accepted only by its link. One message can upload 2000 MB if ETM sends through a local Bot
+  API server (its flag `local_tdlib_api`), else 50 MB.
+- For each message the plugin copies the saved files to unnamed temporary files, which are gone when it is sent, and also
+  when EFB stops or is killed. What it downloads from QQ it keeps in memory, up to 50 MB a file.
 - A picture that holds a video is sent as that video, from the saved file or else downloaded from its link. If neither
   works, its still picture is sent, which can be saved under the same place.
 - A post that Telegram refuses, or whose topic or topic's first message it refuses, is left out with the reason in
@@ -48,8 +53,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   it is left out.
 - When EFB stops, the plugin starts no more calls to Telegram and waits for the one under way, so that its result is
   saved before ETM shuts down and the message is not sent again after the restart. That is a matter of seconds, or at
-  most 5 minutes if Telegram does not answer; the stop time limit of EFB's service (`TimeoutStopSec` in systemd)
-  should allow for it.
+  most 5 minutes if Telegram or the server of saved files does not answer; the stop time limit of EFB's service
+  (`TimeoutStopSec` in systemd) should allow for it.
 - Every message the plugin bridges passes through unchanged.
 
 ## Requirements
@@ -83,6 +88,18 @@ enabled: true
 ```
 
 Only `chat` is required. The other values above are the defaults.
+
+To send saved pictures and videos, add the address of their folder, and the login if the server asks for one:
+
+```yaml
+saved_url: http://files.example.com/dav/qzone
+saved_user: someone
+saved_password_file: ~/.config/qzone-files   # readable only by you (mode 600)
+```
+
+The file holds the password, or a line `QQIMG_WEBDAV_PASSWORD=<password>` as for the upload password of
+[efb_qq_image_fallback](https://github.com/efbfork/efb_qq_image_fallback). It is read again for every file, so a new
+password needs no restart.
 
 ## Enable
 

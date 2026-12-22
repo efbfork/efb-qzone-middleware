@@ -7,14 +7,22 @@ import datetime
 import hashlib
 import json
 import logging
+import os
+import re
 import threading
 import time
 import urllib.request
+from base64 import b64encode
 from collections import Counter
 from contextlib import ExitStack
+from dataclasses import dataclass
 from functools import partial
+from http.client import HTTPResponse
 from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryFile
+from typing import BinaryIO
+from urllib.error import HTTPError
 
 from efb_telegram_master.db import ChatAssoc, MsgLog, SlaveChatInfo, TopicAssoc, database
 from efb_telegram_master.db_runtime import connection_scope
@@ -88,6 +96,32 @@ def confirmed(item: Media) -> bytes:
     return data
 
 
+@dataclass(frozen=True)
+class Saved:
+    """The folder of saved pictures and videos on a WebDAV server, and the login for it."""
+
+    url: str
+    user: str = ""
+    password_file: str = ""  # holds the password, or a line QQIMG_WEBDAV_PASSWORD=<password>
+
+    def open(self, name: str) -> HTTPResponse | None:
+        """The server's answer with the file, or None if it has no such file. If it does not answer, or answers with
+        anything else, the error goes up."""
+        request = urllib.request.Request(f"{self.url.rstrip('/')}/{name[:2]}/{name}")
+        if self.user:
+            password = Path(self.password_file).expanduser().read_text("utf-8").strip()
+            if line := re.search(r"^QQIMG_WEBDAV_PASSWORD=(.*)$", password, re.MULTILINE):
+                password = line[1].strip().strip("'\"")
+            login = b64encode(f"{self.user}:{password}".encode()).decode()
+            request.add_unredirected_header("Authorization", f"Basic {login}")
+        try:
+            return urllib.request.urlopen(request, timeout=30)
+        except HTTPError as error:
+            if error.code == 404:
+                return None
+            raise
+
+
 def history_end():
     """The time of the first post stored. The first read starts at the newest post, so the posts it stores (the feed's
     history) are no newer than this; later reads store the posts that came after."""
@@ -100,9 +134,10 @@ def topic_name(nickname: str | None, uin: int) -> str:
 
 
 class Mirror:
-    def __init__(self, chat: int, poll_interval: int, bot_manager=None, qq=None, saved: Path | None = None):
+    def __init__(self, chat: int, poll_interval: int, bot_manager=None, qq=None, saved: Saved | None = None):
         self.chat, self.poll_interval = chat, poll_interval
-        self.saved = saved  # the folder of saved pictures and videos
+        self.saved = saved
+        self.copies = ExitStack()  # the open copies of saved files, closed after each send
         self._bot_manager, self._qq = bot_manager, qq
         self.stopped = threading.Event()
         self.sending = threading.Lock()  # held while a post is sent, until the result is saved
@@ -284,7 +319,8 @@ class Mirror:
         try:
             thread = self.topic(post.uin, row["userinfo"]["user"].get("nickname"))
             build = partial(render, row, self.qq.qq_face_map(), post.dated)
-            post.message_id = self.send_post(post, thread, build)
+            with self.copies:
+                post.message_id = self.send_post(post, thread, build)
         except NetworkError as error:  # BadRequest, Telegram's refusal, is one of them
             if not isinstance(error, BadRequest) and not self.out_of_tries(post.id):
                 raise
@@ -336,7 +372,8 @@ class Mirror:
             return False
         build = partial(render, json.loads(post.raw), self.qq.qq_face_map(), True)
         try:  # a timeout or network error goes up: the edit is tried again
-            self.send_rich(None, build, edit=post.message_id, post=post, whole=True)
+            with self.copies:
+                self.send_rich(None, build, edit=post.message_id, post=post, whole=True)
             post.dated = True
         except (BadRequest, Unconfirmed) as error:
             log.warning("QQ Zone post %s: its message was not edited to show its time: %s", post.key, error)
@@ -438,19 +475,34 @@ class Mirror:
             return f"https://t.me/c/{chat[4:]}/{message.master_msg_id.split('.', 1)[1]}", name
         return None
 
-    def saved_files(self, post: QzonePost | None, media: list[Media]) -> dict[str, bytes | Path]:
-        """The post's pictures and videos found in the folder of saved files, by media id. A file is named
-        ``<sha256 of the post's key>-<media id>``, with the ending .jpg for a picture of any type and .mp4 for a video.
-        """
+    def saved_files(self, post: QzonePost | None, media: list[Media]) -> dict[str, bytes | BinaryIO]:
+        """Copies of the post's saved pictures and videos, by media id. A file is named ``<sha256 of the post's
+        key>-<media id>``, with the ending .jpg for a picture of any type and .mp4 for a video, and lies in a folder
+        named by the first two characters. If the server does not answer, the error goes up: the post waits, and as it
+        is no error of Telegram's, no try is counted."""
         files = {}
         for item in media if self.saved and post else []:
             if item.kind == "video" and self.tries[post.id] >= MAX_TRIES:  # its upload may be what fails
                 continue
             name = hashlib.sha256(post.key.encode()).hexdigest()
-            path = self.saved / f"{name}-{item.id}.{EXTENSIONS[item.kind]}"
-            if path.exists() and 0 < path.stat().st_size <= self.max_upload:
-                files[item.id] = path
+            if answer := self.saved.open(f"{name}-{item.id}.{EXTENSIONS[item.kind]}"):
+                with answer:
+                    if (answer.length or 0) <= self.max_upload:
+                        files[item.id] = self.copy(answer)
         return files
+
+    def copy(self, answer: HTTPResponse) -> BinaryIO:
+        """A copy of the file in the server's answer. It has no name on the disk, so that nothing is left of it once it
+        is closed or the process is killed."""
+        file = self.copies.enter_context(TemporaryFile())  # noqa: SIM115 - closed with self.copies
+        while data := answer.read(1024 * 1024):
+            if self.stopped.is_set():
+                raise Stopped
+            file.write(data)
+        if answer.length:  # announced, but not read
+            raise ValueError("not a whole file")
+        file.seek(0)
+        return file
 
     def send_rich(
         self, thread_id: int | None, build, edit: int | None = None, post: QzonePost | None = None, whole: bool = False
@@ -478,7 +530,7 @@ class Mirror:
         if stills:
             build = partial(build, stills=frozenset(stills))
             html, media = build()
-            files |= self.saved_files(post, media)
+            files |= self.saved_files(post, [item for item in media if item.id in stills])
         if whole:
             files |= {item.id: confirmed(item) for item in media if item.id not in files}
         try:
@@ -498,7 +550,7 @@ class Mirror:
                 if edit and "not modified" in str(error):
                     return edit
                 refused = error
-        downloaded = {key: file for key, file in files.items() if not isinstance(file, Path)}
+        downloaded = {key: file for key, file in files.items() if isinstance(file, bytes)}
         if len(downloaded) < len(files):  # Telegram takes some files only by URL, e.g. a GIF of more than 10 MB
             try:
                 return self._send(thread_id, html, [item for item in media if item.id in files], downloaded, edit)
@@ -514,36 +566,33 @@ class Mirror:
         return self._send(thread_id, plain, [], {}, edit)
 
     def _send(
-        self, thread_id: int | None, html: str, media: list[Media], files: dict[str, bytes | Path], edit: int | None
+        self, thread_id: int | None, html: str, media: list[Media], files: dict[str, bytes | BinaryIO], edit: int | None
     ) -> int:
         """One sendRichMessage call, or editMessageText for ``edit``. ETM queues no such call, so the main bot makes
         it directly, paced here. Media with a file in ``files`` are uploaded, the others go as URLs."""
-        size = sum(file.stat().st_size if isinstance(file, Path) else len(file) for file in files.values())
+        size = sum(len(file) if isinstance(file, bytes) else os.fstat(file.fileno()).st_size for file in files.values())
         if size > self.max_upload:  # Telegram's answer would look like a network error
             raise BadRequest("Files too large to upload")
         rich: dict = {"html": html}
-        uploads, opened = {}, ExitStack()
+        uploads = {}
         if media:
             rich["media"] = []
             for item in media:
                 source = item.url
                 if file := files.get(item.id):  # uploaded as a part of the request named after the media
-                    if isinstance(file, Path):  # read while it is uploaded, not kept in memory
-                        file = opened.enter_context(file.open("rb"))
                     name = f"{item.id}.{EXTENSIONS[item.kind]}"
                     uploads[item.id] = InputFile(file, filename=name, read_file_handle=False)
                     source = f"attach://{item.id}"
                 rich["media"].append({"id": item.id, "media": {"type": item.kind, "media": source}})
         where = {"message_id": edit} if edit else {"message_thread_id": thread_id}
         timeout = self.bot_manager.file_transfer_timeout(120, size)
-        with opened:
-            self.pace()
-            message = self.bot_manager._bot.do_api_request(
-                "editMessageText" if edit else "sendRichMessage",
-                api_kwargs={"chat_id": self.chat, **where, "rich_message": rich, **uploads},
-                read_timeout=timeout,
-                write_timeout=timeout,
-            )
+        self.pace()
+        message = self.bot_manager._bot.do_api_request(
+            "editMessageText" if edit else "sendRichMessage",
+            api_kwargs={"chat_id": self.chat, **where, "rich_message": rich, **uploads},
+            read_timeout=timeout,
+            write_timeout=timeout,
+        )
         return message["message_id"]
 
     def pace(self) -> None:

@@ -14,7 +14,7 @@ from ehforwarderbot.middleware import Middleware
 from ehforwarderbot.types import InstanceID, ModuleID
 from ruamel.yaml import YAML
 
-from .mirror import Mirror
+from .mirror import Mirror, Saved
 
 __version__ = "0.1.0"
 
@@ -35,7 +35,10 @@ class QzoneMirrorMiddleware(Middleware):
         if not config.get("enabled", True) or not config.get("chat"):
             log.info("QQ Zone mirror: turned off or no chat in %s; staying idle", path)
             return
-        self.mirror = Mirror(int(config["chat"]), int(config.get("poll_interval", 600)), saved=path.parent / "media")
+        saved = None
+        if config.get("saved_url"):
+            saved = Saved(config["saved_url"], config.get("saved_user"), config.get("saved_password_file"))
+        self.mirror = Mirror(int(config["chat"]), int(config.get("poll_interval", 600)), saved=saved)
         # EFB does not tell middlewares that it stops, only channels, the master first. ETM then cuts off its bot's
         # calls; one of the mirror's would leave a message that it does not know of and sends again after the restart.
         stop_master = coordinator.master.stop_polling
