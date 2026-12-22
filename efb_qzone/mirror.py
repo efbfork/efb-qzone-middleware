@@ -297,11 +297,14 @@ class Mirror:
     def send_post(self, post: QzonePost, thread_id: int, build) -> int:
         """Send a post and return its message's id. After MAX_TRIES failed tries it goes without its saved videos, and
         after one more as text only."""
-        if self.tries[post.id] < MAX_TRIES:
+        tries = self.tries[post.id]
+        if tries < MAX_TRIES:
             return self.send_rich(thread_id, build, post=post)
         media = frozenset(item.id for item in build()[1])
-        if self.tries[post.id] == MAX_TRIES:
+        if tries == MAX_TRIES:
+            log.warning("QQ Zone post %s: trying without its saved videos after %d failed tries", post.id, tries)
             return self.send_rich(thread_id, partial(build, stills=media), post=post)
+        log.warning("QQ Zone post %s is sent without media or custom emoji after %d failed tries", post.id, tries)
         return self._send(thread_id, build(dropped=media, plain=True)[0], [], {}, None)
 
     def out_of_tries(self, post_id: int) -> bool:
@@ -460,6 +463,7 @@ class Mirror:
         With ``whole``, nothing is left out, and Telegram gets no URLs but the files confirmed here: ``Unconfirmed`` or
         Telegram's refusal is raised instead.
         """
+        name = f"post {post.id}" if post else f"first message of topic {thread_id}"
         html, media = build()
         files = self.saved_files(post, media)
         stills = set()
@@ -468,7 +472,7 @@ class Mirror:
                 try:
                     files[item.id] = confirmed(item)
                 except Unconfirmed as error:
-                    log.info("QQ Zone post %s: a video is sent as its still picture: %s", post and post.id, error)
+                    log.warning("QQ Zone %s: a video is sent as its still picture: %s", name, error)
                     stills.add(item.id)
         if stills:
             build = partial(build, stills=frozenset(stills))
@@ -500,13 +504,12 @@ class Mirror:
             except BadRequest as error:
                 refused = error
         if any(item.still for item in media):  # their files may be at fault, e.g. too large together
+            log.warning("QQ Zone %s: its videos are sent as their still pictures after: %s", name, refused)
             return self.send_rich(thread_id, partial(build, stills=frozenset(item.id for item in media)), edit, post)
         plain, _ = build(dropped=frozenset(item.id for item in media), plain=True)
         if not media and plain == html:
             raise refused
-        log.info(
-            "%s a QQ Zone message without media or custom emoji after: %s", "Editing" if edit else "Sending", refused
-        )
+        log.warning("QQ Zone %s is sent without media or custom emoji after: %s", name, refused)
         return self._send(thread_id, plain, [], {}, edit)
 
     def _send(

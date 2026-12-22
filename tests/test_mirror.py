@@ -220,6 +220,10 @@ def png(width: int, height: int) -> bytes:
     return file.getvalue()
 
 
+def warnings(caplog, text: str) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.levelname == "WARNING" and text in record.msg]
+
+
 def drain(mirror: Mirror) -> None:
     while mirror.fetch_page():
         pass
@@ -415,7 +419,7 @@ def test_a_post_telegram_refuses_is_recorded_and_the_next_one_is_sent(etm, monke
     assert [post.error for post in QzonePost.select().order_by(QzonePost.time)] == [error, None]
 
 
-def test_a_post_that_keeps_timing_out_goes_without_its_files_or_is_left_out(etm, monkeypatch, tmp_path):
+def test_a_post_that_keeps_timing_out_goes_without_its_files_or_is_left_out(etm, monkeypatch, tmp_path, caplog):
     def video(number):
         return {"videourl": f"https://photovideo.photo.qq.com/{number}.f20.mp4"}
 
@@ -457,6 +461,9 @@ def test_a_post_that_keeps_timing_out_goes_without_its_files_or_is_left_out(etm,
     ]
     uploads = [{key: file.input_file_content for key, file in files.items()} for *_, files in bot.sends]
     assert [files for files in uploads if files] == [{"p0": b"p0.jpg", "p1": b"p1.jpg"}]  # all but the videos
+    ids = [post.id for post in QzonePost.select().order_by(QzonePost.time)]
+    tail = "is sent without media or custom emoji after 4 failed tries"
+    assert warnings(caplog, "without media") == [f"QQ Zone post {ids[2]} {tail}", f"QQ Zone post {ids[3]} {tail}"]
     assert [post.error for post in QzonePost.select().order_by(QzonePost.time)] == [None, None, None, "Timed out", None]
 
 
@@ -714,7 +721,7 @@ def test_saved_videos_are_sent_and_put_into_messages_sent_without_them(etm, monk
     )
 
 
-def test_saved_pictures_are_uploaded_or_sent_by_link_if_telegram_refuses_the_files(etm, monkeypatch, tmp_path):
+def test_saved_pictures_are_uploaded_or_sent_by_link_if_telegram_refuses_the_files(etm, monkeypatch, tmp_path, caplog):
     original = {"cell_userinfo": {"user": {"uin": 10002, "nickname": "原作者"}}, "cell_pic": {"picdata": [picture(0)]}}
     rows = [
         row("i1", 10001, "昵称A", 1, "一张已保存", 2),
@@ -742,9 +749,13 @@ def test_saved_pictures_are_uploaded_or_sent_by_link_if_telegram_refuses_the_fil
         [*links[:2], "attach://p2"],
     ]
     assert "<p><i>[3 个图片或视频无法加载]</i></p>" in posts[3]["html"]
+    reason = "is sent without media or custom emoji after: Rich_message_photo_no_media_found"
+    assert warnings(caplog, "is sent") == [f"QQ Zone post {QzonePost.get(QzonePost.time == 4).id} {reason}"]
 
 
-def test_videos_among_the_pictures_are_sent_as_videos_or_else_as_their_still_pictures(etm, monkeypatch, tmp_path):
+def test_videos_among_the_pictures_are_sent_as_videos_or_else_as_their_still_pictures(
+    etm, monkeypatch, tmp_path, caplog
+):
     def quoted(number):
         return {
             "cell_userinfo": {"user": {"uin": 10002, "nickname": "原作者"}},
@@ -789,6 +800,11 @@ def test_videos_among_the_pictures_are_sent_as_videos_or_else_as_their_still_pic
     assert [rich["html"].split("</p>", 1)[1] for rich, _ in posts[2:]] == [  # after the time
         '<blockquote>[视频]<cite>原作者</cite></blockquote><video src="tg://video?id=o0"></video>',
         '<blockquote>[图片]<cite>原作者</cite></blockquote><img src="tg://photo?id=o0"/>',
+    ]
+    ids = [post.id for post in QzonePost.select().order_by(QzonePost.time)]
+    assert warnings(caplog, "still picture") == [
+        f"QQ Zone post {ids[1]}: its videos are sent as their still pictures after: Rich_message_photo_no_media_found",
+        f"QQ Zone post {ids[3]}: a video is sent as its still picture: video not readable (403)",
     ]
 
 
