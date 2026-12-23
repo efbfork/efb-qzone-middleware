@@ -13,7 +13,7 @@ import threading
 import time
 import urllib.request
 from base64 import b64encode
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
@@ -47,6 +47,7 @@ FETCHES = 4  # saved files of one post fetched at the same time
 LATE = 3600  # seconds; a post sent later than this after it was posted starts with its time
 IDLE_DELAY = 30
 ERROR_DELAY = 60
+TOPIC_GAP = 10  # seconds between making a topic and its first message; a bot that sends sooner may be refused for good
 NEW_TOPIC = 600  # seconds; a topic is new for so long, and a post waits for so long until Telegram knows its new topic
 FEED_TIMEOUT = 90
 STOP_WAIT = 300  # seconds; EFB's stop waits at most this long for the calls to Telegram under way
@@ -73,7 +74,8 @@ class NoRoom(Exception):
 
 
 class UnknownTopic(Exception):
-    """Telegram does not know a new topic yet; the argument is the topic's thread ID."""
+    """Telegram does not know a new topic yet; the arguments are the topic's thread ID and the ID of the other bot that
+    the poster got for this, None if there is none."""
 
 
 class Unconfirmed(Exception):
@@ -233,6 +235,7 @@ class Mirror:
         self.made: dict[int, float] = {}  # when the topic of a poster was made, if it was since the start
         # Posters whose new topic Telegram does not know: when it first said so, and when their posts are tried again
         self.unknown: dict[int, tuple[float, float]] = {}
+        self.barred: defaultdict[int, set[int]] = defaultdict(set)  # the bots it said so to before they got into it
 
     @property
     def qq(self):
@@ -397,9 +400,10 @@ class Mirror:
 
         A poster keeps their bot. One without a bot gets the one whose posters have the fewest posts; for a poster with
         GIFs, the two bots that ETM tries first for its own messages are left out if there are at least two others.
-        While a bot is gone, the main bot sends for its posters; while it is not known whether it is gone, their posts
-        wait. Nobody picks a post of a poster who has one under way with another bot: their posts go out one by one, in
-        order. The posts of a poster whose new topic Telegram does not know yet are left out until their next try.
+        While a bot is gone, the main bot sends for its posters, or they get another one if Telegram does not know their
+        topic for the main bot; while it is not known whether it is gone, their posts wait. Nobody picks a post of a
+        poster who has one under way with another bot: their posts go out one by one, in order. The posts of a poster
+        whose topic was made less than TOPIC_GAP seconds ago, or which Telegram does not know yet, are left out.
 
         Nothing is sent before the first full read of the feed ends, nor while a later read is under way: a read
         stores the newest page first, and the older posts of its later pages must go out before those of the first.
@@ -408,6 +412,7 @@ class Mirror:
         with self.choosing, connection_scope(database):
             busy = {other.uin for other in self.bots if other is not bot}  # first: the query may see their posts unsent
             unknown = [uin for uin, (_, again) in list(self.unknown.items()) if again > time.monotonic()]
+            unknown += [uin for uin, made in list(self.made.items()) if made + TOPIC_GAP > time.monotonic()]
             waiting = list(  # one query, so that the read cannot store a page between the check and the pick
                 QzonePost.select(QzonePost.id, QzonePost.uin)
                 .where(QzonePost.message_id.is_null(), QzonePost.error.is_null(), fn.EXISTS(idle))
@@ -419,22 +424,30 @@ class Mirror:
             owners = dict(QzoneAuthor.select(QzoneAuthor.uin, QzoneAuthor.bot_id).tuples())
             for post in waiting:
                 owner = owners.get(post.uin)
-                if owner is None:
-                    if None in usable.values():
-                        continue
-                    free = [bot_id for bot_id in usable if usable[bot_id]]
-                    # ETM tries the main bot first, then the others in the order of their IDs as text
-                    others = sorted((bot_id for bot_id in free if bot_id != self.main.id), key=str)[1:]
-                    if len(others) >= 2 and self.has_gifs(post.uin):
-                        free = others
-                    owner = owners[post.uin] = self.least_used(free, owners)
-                    QzoneAuthor.update(bot_id=owner).where(QzoneAuthor.uin == post.uin).execute()
                 if usable.get(owner, False) is False:  # disabled, not in the group, or no longer in ETM's configuration
-                    owner = self.main.id
+                    new = owner is None or self.main.id in self.barred[post.uin]
+                    owner = self.assign(post.uin, usable, owners) if new else self.main.id
                 if owner == bot.id and usable[owner] and post.uin not in busy:
                     bot.uin = post.uin
                     return QzonePost.get_by_id(post.id)
         return None
+
+    def assign(self, uin: int, usable: dict[int, bool | None], owners: dict[int, int | None]) -> int | None:
+        """Give the poster a bot that Telegram has not refused in their new topic; None if there is none, or while it is
+        not known which bots are gone."""
+        if None in usable.values():
+            return None
+        free = [bot_id for bot_id in usable if usable[bot_id]]
+        # ETM tries the main bot first, then the others in the order of their IDs as text
+        others = sorted((bot_id for bot_id in free if bot_id != self.main.id), key=str)[1:]
+        if len(others) >= 2 and self.has_gifs(uin):
+            free = others
+        free = [bot_id for bot_id in free if bot_id not in self.barred[uin]]
+        if not free:
+            return None
+        owners[uin] = self.least_used(free, owners)
+        QzoneAuthor.update(bot_id=owners[uin]).where(QzoneAuthor.uin == uin).execute()
+        return owners[uin]
 
     @staticmethod
     def has_gifs(uin: int) -> bool:
@@ -461,13 +474,20 @@ class Mirror:
         row = json.loads(post.raw)
         try:
             thread = self.topic(post.uin, row["userinfo"]["user"].get("nickname"), bot)
+            if thread is None:
+                return True
             build = partial(render, row, self.qq.qq_face_map(), post.dated)
             with bot.copies:
                 post.message_id = self.send_post(bot, post, thread, build)
             self.unknown.pop(post.uin, None)
         except UnknownTopic as error:
-            text = "QQ Zone post %s waits, as Telegram does not know its new topic %s yet; next try in %d s"
-            log.warning(text, post.id, error, ERROR_DELAY)
+            thread, other = error.args
+            if other:
+                text = "QQ Zone post %s goes to bot %s, as Telegram does not know its new topic %s for bot %s; "
+                log.warning(text + "next try in %d s", post.id, other, thread, self.calling.bot_id, ERROR_DELAY)
+            else:
+                text = "QQ Zone post %s waits, as Telegram does not know its new topic %s yet; next try in %d s"
+                log.warning(text, post.id, thread, ERROR_DELAY)
             return True
         except NetworkError as error:  # BadRequest, Telegram's refusal, is one of them
             if not isinstance(error, BadRequest) and not self.out_of_tries(bot, post.id):
@@ -530,20 +550,24 @@ class Mirror:
             post.save(only=[QzonePost.dated, QzonePost.error])
         return True
 
-    def topic(self, uin: int, nickname: str | None, bot: Bot) -> int:
-        """The poster's topic: created with a pinned first message on their first post, which ``bot`` sends. When they
-        rename, the topic and that message take the new name. The name is their QQ number if Telegram refuses the
-        nickname. All this is done by the main bot, which has the rights for it."""
+    def topic(self, uin: int, nickname: str | None, bot: Bot) -> int | None:
+        """The poster's topic with its pinned first message, for a post that ``bot`` sends. None if they had no topic:
+        it is made now, and their posts wait TOPIC_GAP seconds. When they rename, the topic and that message take the
+        new name. The name is their QQ number if Telegram refuses the nickname. All this is done by the main bot, which
+        has the rights for it; but ``bot`` sends the first message if Telegram does not know the topic for the main bot.
+        """
         name = topic_name(nickname, uin)
         with connection_scope(database):
             author = QzoneAuthor.get_or_none(QzoneAuthor.uin == uin)
         if author is None:
-            author = self.create_topic(uin, name, bot)
-        elif name not in (author.name, author.refused):
-            self.rename(author, name)
+            self.create_topic(uin, name, bot)
+            return None
+        if name not in (author.name, author.refused):
+            self.rename(author, name, bot)
         if author.intro_id is None:
             build = partial(render_intro, uin, author.name, self.chat_link(uin))
-            author.intro_id = self.send_rich(self.main, author.thread_id, build)
+            sender = bot if self.main.id in self.barred[uin] else self.main
+            author.intro_id = self.send_rich(sender, author.thread_id, build)
             with connection_scope(database):
                 author.save()
             self.unknown.pop(uin, None)
@@ -555,7 +579,8 @@ class Mirror:
                 )
             except BadRequest as error:  # Telegram will not pin it: the posts go on without a pinned message
                 self.wait_if_new(author.thread_id, error)
-                log.warning("QQ Zone topic %s: its first message could not be pinned: %s", author.thread_id, error)
+                text = "QQ Zone topic %s: its first message %s could not be pinned: %s"
+                log.warning(text, author.thread_id, author.intro_id, error)
             author.pinned = True
             with connection_scope(database):
                 author.save()
@@ -572,16 +597,20 @@ class Mirror:
             log.warning("QQ Zone topic for %s could not have their nickname as its name: %s", uin, error)
             return self.create_topic(uin, str(uin), bot, refused=name)
         self.made[uin] = time.monotonic()
+        self.barred.pop(uin, None)
         with connection_scope(database):
             return QzoneAuthor.create(
                 uin=uin, name=name, refused=refused, thread_id=topic.message_thread_id, bot_id=bot.id
             )
 
-    def wait_if_new(self, thread_id: int | None, error: BadRequest) -> None:
+    def wait_if_new(self, thread_id: int | None, error: BadRequest, bot: Bot | None = None) -> None:
         """Raise ``UnknownTopic`` if Telegram refused a call because it does not know the topic, and the topic is new:
         still without its first message or a post, or made less than NEW_TOPIC seconds ago. Telegram may not know a
-        topic yet some seconds after it made it. NEW_TOPIC seconds after the first such refusal the waiting ends, for
-        all posts of the poster, until a message gets through."""
+        topic yet some seconds after it made it, and a bot refused then may be refused for ever, while others are not.
+        So if ``bot``, which sent the message, has nothing in the topic yet, the poster gets one not refused so far. It
+        tries after ERROR_DELAY too: a bot that asks too soon may be refused like the first. Once no bot is left and
+        NEW_TOPIC seconds are over since the first such refusal, the waiting ends, for all posts of the poster, until a
+        message gets through."""
         if "thread not found" not in str(error):
             return
         with connection_scope(database):
@@ -594,13 +623,24 @@ class Mirror:
         if author.uin not in self.unknown and not new:
             return
         first = self.unknown.get(author.uin, (now, now))[0]
-        if now - first < NEW_TOPIC:
+        barred, other = self.barred[author.uin], None
+        # The main bot sent the first message, or the poster's bot if the main bot was refused
+        inside = sent or author.intro_id is not None and (bot is self.main or self.main.id in barred)
+        if bot and not inside:
+            barred.add(bot.id)
+            with self.choosing, connection_scope(database):
+                usable = {each.id: each.usable(self.chat) for each in self.bots}
+                owners = dict(QzoneAuthor.select(QzoneAuthor.uin, QzoneAuthor.bot_id).tuples())
+                other = owners[author.uin]
+                if other in barred or not usable.get(other):  # else only the main bot was refused, not the poster's
+                    other = self.assign(author.uin, usable, owners)
+        if other or now - first < NEW_TOPIC:
             self.unknown[author.uin] = first, now + ERROR_DELAY
-            raise UnknownTopic(thread_id) from error
+            raise UnknownTopic(thread_id, other) from error
 
-    def rename(self, author: QzoneAuthor, name: str, refused: str | None = None) -> None:
+    def rename(self, author: QzoneAuthor, name: str, bot: Bot, refused: str | None = None) -> None:
         """Rename the poster's topic, to their QQ number if Telegram refuses ``name``, and edit its first message to
-        show the new name."""
+        show the new name. Only the bot that sent a message can edit it: the main bot, or else the poster's ``bot``."""
         try:
             self.pace(self.main)
             self.bot_manager.edit_forum_topic(chat_id=self.chat, message_thread_id=author.thread_id, name=name)
@@ -609,14 +649,18 @@ class Mirror:
             if "Topic_not_modified" not in str(error):
                 log.warning("QQ Zone topic %s could not be renamed: %s", author.thread_id, error)
                 if name != str(author.uin):
-                    self.rename(author, str(author.uin), refused=name)
+                    self.rename(author, str(author.uin), bot, refused=name)
                 return
         if author.intro_id is not None:  # a timeout or network error goes up: the post waits and this is tried again
             build = partial(render_intro, author.uin, name, self.chat_link(author.uin))
-            try:
-                self.send_rich(self.main, author.thread_id, build, edit=author.intro_id)
-            except BadRequest as error:  # Telegram will not edit it, e.g. it was deleted: only the topic is renamed
-                log.warning("QQ Zone topic %s: its first message could not be edited: %s", author.thread_id, error)
+            for sender in dict.fromkeys((self.main, bot)):
+                try:
+                    self.send_rich(sender, author.thread_id, build, edit=author.intro_id)
+                    break
+                except BadRequest as error:  # Telegram will not edit it, e.g. it was deleted: only the topic is renamed
+                    answer = error
+            else:
+                log.warning("QQ Zone topic %s: its first message could not be edited: %s", author.thread_id, answer)
         with connection_scope(database):
             author.name, author.refused = name, refused
             author.save()
@@ -739,7 +783,7 @@ class Mirror:
         except BadRequest as error:
             if edit and "not modified" in str(error):  # the same edit went through before, e.g. before a timeout
                 return edit
-            if whole:
+            if whole or "to edit not found" in str(error) or "can't be edited" in str(error):  # in no other form either
                 raise
             refused = error
         except (RetryAfter, UnknownTopic):  # refused before Telegram has taken these GIFs
@@ -824,7 +868,7 @@ class Mirror:
                 write_timeout=timeout,
             )
         except BadRequest as error:
-            self.wait_if_new(thread_id, error)
+            self.wait_if_new(thread_id, error, bot)
             raise
         except Forbidden:  # no longer in the group: ETM asks Telegram again 5 minutes after it was told so
             if bot.auxiliary:
