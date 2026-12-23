@@ -1041,10 +1041,11 @@ def test_a_bot_sends_at_most_3_gifs_in_5_minutes_or_one_post_with_more(etm, monk
             raise refusal
         return send(endpoint, api_kwargs, **timeouts)
 
-    rows = [row(f"g{order}", 10001, "昵称", order, "动图", count) for order, count in enumerate((2, 1, 2, 4, 3), 1)]
+    counts = (2, 1, 1, 2, 4, 3)
+    rows = [row(f"g{order}", 10001, "昵称", order, "动图", count) for order, count in enumerate(counts, 1)]
     for order, post in enumerate(rows, 1):
         for number in range(len(post["pic"]["picdata"])):
-            saved(server.folder, post, f"p{number}.jpg").write_bytes(gif(2 if order < 5 else 1))
+            saved(server.folder, post, f"p{number}.jpg").write_bytes(gif(2 if order < 6 else 1))
     person(10001, 1)
     bot = FakeBot()
     send, bot.do_api_request = bot.do_api_request, request
@@ -1058,10 +1059,11 @@ def test_a_bot_sends_at_most_3_gifs_in_5_minutes_or_one_post_with_more(etm, monk
         (0, ("animation", 2)),
         (10, ("animation", 1)),  # refused, but Telegram counts this GIF too
         (20, ("photo", 1)),
-        (310, ("animation", 2)),  # 5 minutes after the end of the call with the first 2
-        (620, ("animation", 4)),  # 5 minutes after the last GIF; refused for 20 s, so Telegram has not taken these
-        (650, ("animation", 4)),
-        (660, ("photo", 3)),
+        (310, ("animation", 1)),  # 5 minutes after the end of the call with 2
+        (320, ("animation", 2)),  # 5 minutes after the end of the refused call
+        (630, ("animation", 4)),  # 5 minutes after the last GIF; refused for 20 s, so Telegram has not taken these
+        (660, ("animation", 4)),
+        (670, ("photo", 3)),
     ]
 
 
