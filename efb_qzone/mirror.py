@@ -50,7 +50,7 @@ ERROR_DELAY = 60
 FEED_TIMEOUT = 90
 STOP_WAIT = 300  # seconds; EFB's stop waits at most this long for the calls to Telegram under way
 MAX_REFUSALS = 5  # refused or failed reads of one saved page in a row before it is given up
-MAX_TRIES = 3  # tries that fail while Telegram answers other calls; then a post goes without its saved videos
+MAX_TRIES = 3  # failed tries while Telegram answers other calls; then a post goes without saved videos or moving GIFs
 MAX_DOWNLOAD = 50 * 1024 * 1024  # bytes; larger pictures or videos are not downloaded, as they are kept in memory
 MAX_PHOTO = 10 * 1024 * 1024  # bytes; Telegram takes a larger picture only as a document
 MIN_GIF = 10 * 1024  # bytes; Telegram refuses a message that shows a smaller GIF as an animation
@@ -437,8 +437,8 @@ class Mirror:
         return True
 
     def send_post(self, bot: Bot, post: QzonePost, thread_id: int, build) -> int:
-        """Send a post and return its message's id. After MAX_TRIES failed tries it goes without its saved videos, and
-        after one more as text only."""
+        """Send a post and return its message's id. After MAX_TRIES failed tries it goes without its saved videos and
+        with its GIFs as still pictures, and after one more as text only."""
         tries = self.tries[post.id]
         if tries < MAX_TRIES:
             return self.send_rich(bot, thread_id, build, post=post)
