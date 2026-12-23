@@ -671,6 +671,9 @@ class Mirror:
             if whole:
                 raise
             refused = error
+        except RetryAfter:  # refused for sending too fast: Telegram has not taken these GIFs
+            gifs = []
+            raise
         finally:
             bot.gifs.extend([time.monotonic()] * len(gifs))
         shown = build

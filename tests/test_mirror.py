@@ -1027,6 +1027,7 @@ def test_a_post_whose_moving_gif_telegram_does_not_take_is_sent_with_all_its_pic
 
 def test_a_bot_sends_at_most_6_gifs_in_5_minutes_or_one_post_with_more(etm, monkeypatch, server):
     clock, starts = [0.0], []
+    refusals = {2: BadRequest("Rich_message_video_invalid"), 7: RetryAfter(20)}  # by the number of GIFs, once each
 
     def wait(delay):
         assert delay != mirror_module.ERROR_DELAY
@@ -1037,8 +1038,8 @@ def test_a_bot_sends_at_most_6_gifs_in_5_minutes_or_one_post_with_more(etm, monk
         kinds = Counter(item["media"]["type"] for item in api_kwargs["rich_message"]["media"])
         starts.append((clock[0], *kinds.items()))
         clock[0] += 10
-        if kinds["animation"] == 2:
-            raise BadRequest("Rich_message_video_invalid")
+        if refusal := refusals.pop(kinds["animation"], None):
+            raise refusal
         return send(endpoint, api_kwargs, **timeouts)
 
     rows = [row(f"g{number}", 10001, "昵称", number, "动图", number) for number in (4, 2, 1, 7, 3)]
@@ -1060,8 +1061,9 @@ def test_a_bot_sends_at_most_6_gifs_in_5_minutes_or_one_post_with_more(etm, monk
         (10, ("animation", 2)),  # refused, but Telegram counts these GIFs too
         (20, ("photo", 2)),
         (310, ("animation", 1)),  # 5 minutes after the end of the call with 4
-        (620, ("animation", 7)),  # 5 minutes after the last GIF
-        (630, ("photo", 3)),
+        (620, ("animation", 7)),  # 5 minutes after the last GIF; refused for 20 s, so Telegram has not taken these
+        (650, ("animation", 7)),
+        (660, ("photo", 3)),
     ]
 
 
