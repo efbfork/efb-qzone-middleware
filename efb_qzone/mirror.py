@@ -102,7 +102,7 @@ def document_type(file: bytes | BinaryIO) -> str | None:
 def confirmed(item: Media) -> bytes:
     """The picture or video, if QQ still gives the one from the feed: the answer has its type, and a picture with a
     signed m.qpic.cn URL its exact size in the feed. The feed's sizes of other pictures are not exact."""
-    signed = "//m.qpic.cn/" in item.url and "dis_t=" in item.url
+    signed = item.kind == "photo" and "//m.qpic.cn/" in item.url and "dis_t=" in item.url
     try:
         data, mime = fetch(item.url)
         size = Image.open(BytesIO(data)).size if signed and all(item.size) else item.size
@@ -691,6 +691,9 @@ class Mirror:
                     uploads[item.id] = InputFile(file, filename=name, read_file_handle=False)
                     if item.id in documents:
                         entry["type"] = "document"
+                    elif item.kind == "video":  # Telegram shows a large one as a square if it is not told the shape
+                        details = zip(("width", "height", "duration"), (*item.size, item.duration))
+                        entry |= {key: value for key, value in details if value}
                 rich["media"].append({"id": item.id, "media": entry})
         where = {"message_id": edit} if edit else {"message_thread_id": thread_id}
         timeout = self.bot_manager.file_transfer_timeout(120, size)

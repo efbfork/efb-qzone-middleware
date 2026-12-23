@@ -946,6 +946,29 @@ def test_saved_pictures_over_telegrams_limits_are_uploaded_as_documents_below_th
     assert {(item["media"]["type"], item["media"]["media"][:8]) for item in linked["media"]} == {("photo", "https://")}
 
 
+def test_uploaded_videos_have_the_shape_and_length_the_feed_gives(etm, server):
+    def video(number, width, height, milliseconds):
+        cover = {"1": {"url": "https://photovideo.photo.qq.com/cover.jpg", "width": width, "height": height}}
+        return clip(number)["videodata"] | {"coverurl": cover, "videotime": milliseconds}
+
+    author = {"user": {"uin": 10002, "nickname": "原作者"}}
+    pictures = [picture(1) | {"videodata": video(1, 480, 852, 61_499)}, picture(2)]
+    original = {"cell_userinfo": author, "cell_video": video(2, 0, 0, 0)}
+    post = row("v1", 10001, "昵称A", 1, video=video(0, 1280, 720, 1_500), pic={"picdata": pictures}, original=original)
+    for name in ("v0.mp4", "p0.mp4", "ov0.mp4"):
+        saved(server.folder, post, name).write_bytes(b"video")
+    bot = FakeBot()
+    drain(Mirror(CHAT, 600, bot, FakeQQ({"": ([post], "")}), saved=server.saved))
+
+    media = {item["id"]: item["media"] for item in bot.sends[-1][3]["media"]}
+    assert media.pop("p1")["type"] == "photo"
+    assert media == {
+        "v0": {"type": "video", "media": "attach://v0", "width": 1280, "height": 720, "duration": 2},
+        "p0": {"type": "video", "media": "attach://p0", "width": 480, "height": 852, "duration": 61},
+        "ov0": {"type": "video", "media": "attach://ov0"},  # the feed does not know them
+    }
+
+
 @pytest.mark.parametrize("trouble", [503, 404, "silent", "cut", "login"])
 def test_posts_wait_while_the_server_of_saved_files_does_not_give_them(etm, monkeypatch, server, caplog, trouble):
     rows = [row("w1", 10001, "昵称A", 1, "要修改", 1), row("w2", 10001, "昵称A", 2, "要发送", 1)]

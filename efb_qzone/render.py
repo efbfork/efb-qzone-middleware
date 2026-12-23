@@ -25,8 +25,9 @@ class Media:
     id: str  # names the media in the HTML and in the request
     kind: str  # "photo" or "video"
     url: str
-    size: tuple[int, int] = (0, 0)  # a picture's width and height in the feed; 0 when the feed does not know them
+    size: tuple[int, int] = (0, 0)  # width and height, of a video those of its cover; 0 when the feed has none
     still: bool = False  # a video from among the pictures: the feed also has a still picture of it
+    duration: int = 0  # a video's length in seconds; 0 when the feed does not know it
 
     def tag(self) -> str:
         if self.kind == "photo":
@@ -63,6 +64,15 @@ def face_html(code: str, faces: dict, plain: bool) -> str:
     return f'<tg-emoji emoji-id="{escape(custom["custom_emoji_id"])}">{custom["emoji"]}</tg-emoji>'
 
 
+def videos(media_id: str, data: dict | None, still: bool = False) -> list[Media]:
+    """The video, if there is one. The feed does not have its size, but that of its cover, which has the same shape."""
+    if not (url := (data or {}).get("videourl")):
+        return []
+    cover = (data.get("coverurl") or {}).get("1") or {}
+    size = (cover.get("width") or 0, cover.get("height") or 0)
+    return [Media(media_id, "video", url, size, still, round((data.get("videotime") or 0) / 1000))]
+
+
 def photos(picdata, prefix: str, stills: frozenset[str]) -> list[Media]:
     """The pictures. One that holds a video gives the video, or its still picture if its id is in ``stills``."""
     if isinstance(picdata, dict):  # a share card has one picture
@@ -74,10 +84,8 @@ def photos(picdata, prefix: str, stills: frozenset[str]) -> list[Media]:
         if url := full.get("url"):
             size = (full.get("width") or 0, full.get("height") or 0)
             item = Media(f"{prefix}{len(items)}", "photo", url, size)
-            video = (photo.get("videodata") or {}).get("videourl")
-            if video and item.id not in stills:
-                item = Media(item.id, "video", video, still=True)
-            items.append(item)
+            video = [] if item.id in stills else videos(item.id, photo.get("videodata"), still=True)
+            items += video or [item]
     return items
 
 
@@ -138,11 +146,7 @@ def render(
         if card.get("summary"):
             blocks.append(f"<p>{escape(card['summary'])}</p>")
         add_media(photos(card.get("picdata"), "c", stills))
-    video = post.get("video") or {}
-    add_media(
-        ([Media("v0", "video", video["videourl"])] if video.get("videourl") else [])
-        + photos((post.get("pic") or {}).get("picdata"), "p", stills)
-    )
+    add_media(videos("v0", post.get("video")) + photos((post.get("pic") or {}).get("picdata"), "p", stills))
     blocks.append(more_html(post.get("pic"), comm.get("curlikekey")))
 
     original = post.get("original") or {}
@@ -153,8 +157,7 @@ def render(
             author = f"QQ {match[1]}"  # the original is not shown in the feed; only its author's number is
         cite = f"<cite>{escape(author)}</cite>" if author else ""
         tag = "blockquote expandable" if len(quote) > LONG_QUOTE else "blockquote"
-        video = (original.get("cell_video") or {}).get("videourl")
-        shown = [Media("ov0", "video", video)] if video else []
+        shown = videos("ov0", original.get("cell_video"))
         shown += photos((original.get("cell_pic") or {}).get("picdata"), "o", stills)
         if quote.strip() in STAND_INS:
             body = f"<i>QQ 没有提供原动态的内容</i>{link_html(comm.get('orglikekey'))}"

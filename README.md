@@ -50,6 +50,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
 - Telegram takes an uploaded picture only up to 10 MB, up to 10000 pixels in width and height together, and up to 20
   times as long as wide. A picture or GIF over one of these limits is uploaded as a document, which the message shows
   below its other pictures.
+- An uploaded video is sent with its length and the width and height of its cover, as far as the feed has them.
+  Without them Telegram shows large videos as a square.
 - For each message the plugin copies the saved files, 4 at a time, to unnamed temporary files, which are gone when it is
   sent, and also when EFB stops or is killed. Where `/tmp` is in memory they take memory, so only one message with
   videos is copied and sent at a time, whichever bot sends it. What the plugin downloads from QQ it keeps in memory, up
