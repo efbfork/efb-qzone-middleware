@@ -37,7 +37,7 @@ from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, Time
 
 from efb_qzone import QzoneMirrorMiddleware
 from efb_qzone import mirror as mirror_module
-from efb_qzone.mirror import Mirror, Saved, Stopped
+from efb_qzone.mirror import Bot, Mirror, Saved, Stopped
 from efb_qzone.models import QzoneAuthor, QzonePost, create_tables
 from efb_qzone.render import render
 
@@ -293,8 +293,8 @@ def drain(mirror: Mirror) -> None:
         pass
 
 
-def run_send_loop(mirror: Mirror) -> None:
-    """Run the send loop until it has nothing to send."""
+def run_send_loop(mirror: Mirror, bot: Bot | None = None) -> None:
+    """Run the send loop of the bot, or of the main bot, until it has nothing to send."""
     errors = itertools.count(1)
 
     def wait(delay):
@@ -302,7 +302,7 @@ def run_send_loop(mirror: Mirror) -> None:
         return delay == mirror_module.IDLE_DELAY
 
     mirror.stopped = SimpleNamespace(wait=wait, is_set=lambda: False)
-    mirror.send_loop(mirror.main)
+    mirror.send_loop(bot or mirror.main)
 
 
 def add_bots(main: FakeBot, *bot_ids: int) -> list[AuxiliaryBot]:
@@ -1283,6 +1283,23 @@ def test_the_other_bots_go_on_while_one_waits_but_not_far_ahead_of_it(etm, monke
         until(lambda: len(sent_by(main)) == 2 and record.bot.do_api_request.called)
         sleep(0.1)  # time for more
     assert sent_by(main) == [("p2", 1), ("p4", 1)] and record.bot.do_api_request.call_count == 1
+
+
+def test_the_log_names_the_bot_that_telegram_refuses_for_sending_too_fast(etm, caplog):
+    main = FakeBot()
+    (record,) = add_bots(main, 2)
+    for bot, seconds in ((main, 17), (record.bot, 35)):
+        bot.do_api_request = Mock(side_effect=[RetryAfter(seconds), {"message_id": seconds}])
+    QzoneAuthor.create(uin=11, name="昵称", thread_id=11, bot_id=2)  # the main bot still has to send the first message
+    mirror = Mirror(CHAT, 600, main, FakeQQ({"": (posts(11, 1), "")}))
+    assert not mirror.fetch_page()
+    run_send_loop(mirror, mirror.bots[1])
+
+    assert QzoneAuthor.get().intro_id == 17 and QzonePost.get().message_id == 35
+    assert [record.getMessage() for record in caplog.records if record.levelname == "WARNING"] == [
+        "Telegram refused QQ Zone bot 1 for sending too fast; next try in 17 s",
+        "Telegram refused QQ Zone bot 2 for sending too fast; next try in 35 s",
+    ]
 
 
 def test_efb_stops_after_the_messages_of_all_bots_are_saved(etm, monkeypatch):

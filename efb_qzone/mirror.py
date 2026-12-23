@@ -186,6 +186,7 @@ class Mirror:
         self.choosing = threading.Lock()  # held while a bot picks its next post
         self.videos = threading.RLock()  # held while a post with videos is copied and sent: /tmp may be in memory
         self.stopped = threading.Event()
+        self.calling = threading.local()  # .bot_id: the bot that makes this thread's latest call to Telegram
         self.refusals = 0
         self.tries = Counter()  # failed tries by post id, without those during an outage
 
@@ -335,6 +336,8 @@ class Mirror:
             except RetryAfter as error:
                 retry = error.retry_after
                 delay = retry.total_seconds() if isinstance(retry, datetime.timedelta) else float(retry)
+                name = self.calling.bot_id  # not always this bot: the main bot sends the first messages of topics
+                log.warning("Telegram refused QQ Zone bot %s for sending too fast; next try in %d s", name, delay)
             except Exception:  # no connection, topic not created: try the same post again later
                 log.warning("QQ Zone post could not be sent; trying again later", exc_info=True)
                 delay = ERROR_DELAY
@@ -717,3 +720,4 @@ class Mirror:
             if self.stopped.wait(max(0.0, bot.last_send + SEND_INTERVAL - time.monotonic())):
                 raise Stopped
             bot.last_send = time.monotonic()
+            self.calling.bot_id = bot.id
