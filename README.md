@@ -58,7 +58,9 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   refuses as invalid is not sent again: the message stays as it is, with the reason in `error`.
 - To leave some of these GIFs to ETM's own messages, a bot sends a post with moving GIFs only if they and those it sent
   for the plugin in the last 5 minutes are at most 3. A post with more than 3 goes out when the bot sent none in that
-  time. While a post waits for this, the other posts of the same bot wait too, and the other bots go on.
+  time. A bot that sent 5 or more GIFs in that time, those for ETM included, sends no post with moving GIFs either. The
+  plugin counts ETM's GIFs in ETM's message log; of a message into which ETM merged several, it counts at most one.
+  While a post waits for this, the other posts of the same bot wait too, and the other bots go on.
 - An uploaded video is sent with its length and the width and height of its cover, as far as the feed has them.
   Without them Telegram shows large videos as a square.
 - For each message the plugin copies the saved files, 4 at a time, to unnamed temporary files, which are gone when it is

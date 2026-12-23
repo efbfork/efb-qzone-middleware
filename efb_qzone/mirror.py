@@ -57,6 +57,7 @@ MIN_GIF = 10 * 1024  # bytes; Telegram refuses a message that shows a smaller GI
 MAX_GIFS = 10  # animations in one message; Telegram takes no more uploaded GIFs from a bot in 5 minutes
 GIF_WINDOW = 300  # seconds; these 5 minutes
 GIF_SHARE = 3  # GIFs a bot sends in them, to leave some to ETM; a post with more goes when there were none before it
+GIF_LIMIT = 5  # GIFs a bot has sent in them, for ETM or the plugin, from which on it sends no post with GIFs
 TOPIC_NAME_LIMIT = 128
 EXTENSIONS = {"photo": "jpg", "video": "mp4", "animation": "gif"}
 MIME_TYPES = {"photo": "image/", "video": "video/"}
@@ -195,6 +196,18 @@ class Bot:
         if self.auxiliary is None:
             return True
         return not self.auxiliary.disabled and self.auxiliary.check_membership_tri(chat)
+
+    def gifs_for_etm(self) -> list[float]:
+        """How many seconds ago the bot sent each of ETM's GIFs of the last 5 minutes, from ETM's message log. A merged
+        message counts as one GIF if the first picture it shows is one."""
+        now = datetime.datetime.now()  # local time without a zone, as in the log
+        with connection_scope(database):
+            rows = MsgLog.select(MsgLog.time).where(
+                MsgLog.time > now - datetime.timedelta(seconds=GIF_WINDOW),
+                MsgLog.media_type == "Animation",
+                MsgLog.sender_bot_id == (str(self.id) if self.auxiliary else None),
+            )
+            return [(now - sent).total_seconds() for (sent,) in rows.tuples()]
 
 
 class Mirror:
@@ -663,6 +676,9 @@ class Mirror:
             bot.gifs = [at for at in bot.gifs if at > now - GIF_WINDOW]
             if len(bot.gifs) > others:
                 raise NoRoom(bot.gifs[-others - 1] + GIF_WINDOW - now)
+            sent = sorted([*bot.gifs, *(now - ago for ago in bot.gifs_for_etm())])
+            if len(sent) >= GIF_LIMIT:
+                raise NoRoom(sent[-GIF_LIMIT] + GIF_WINDOW - now)
         try:
             return self._send(bot, thread_id, build, first, files, edit)
         except BadRequest as error:

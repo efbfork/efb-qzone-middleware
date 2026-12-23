@@ -38,7 +38,7 @@ from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, Time
 
 from efb_qzone import QzoneMirrorMiddleware
 from efb_qzone import mirror as mirror_module
-from efb_qzone.mirror import Bot, Mirror, Saved, Stopped
+from efb_qzone.mirror import Bot, Mirror, NoRoom, Saved, Stopped
 from efb_qzone.models import QzoneAuthor, QzonePost, create_tables
 from efb_qzone.render import render
 
@@ -1063,6 +1063,50 @@ def test_a_bot_sends_at_most_3_gifs_in_5_minutes_or_one_post_with_more(etm, monk
         (650, ("animation", 4)),
         (660, ("photo", 3)),
     ]
+
+
+@pytest.mark.parametrize(("busy", "other"), [(1, 2), (2, 1)], ids=["main bot", "auxiliary bot"])
+def test_a_bot_that_sent_5_gifs_in_5_minutes_counting_those_for_etm_sends_no_more(etm, server, busy, other):
+    ids, now = itertools.count(100), datetime.datetime.now()
+
+    def log(bot_id, kind, *ages):
+        for age in ages:
+            MsgLog.create(
+                master_msg_id=f"-1001112223334.{next(ids)}",
+                slave_message_id="m",
+                text="",
+                slave_origin_uid="milkice.qq private_10003",
+                media_type=kind,
+                msg_type="Image",
+                sent_to="blueset.telegram",
+                sender_bot_id=None if bot_id == 1 else str(bot_id),
+                time=now - datetime.timedelta(seconds=age),
+            )
+
+    log(busy, "Animation", 90, 100, 60, 80)
+    log(other, "Animation", 310, 320, 330, 340, 350)
+    log(other, "Photo", 60, 70, 80, 90, 100)
+    order = [busy, other, busy, other]
+    rows = [row(f"t{time}", 10000 + bot_id, "昵称", time, "动图", 1) for time, bot_id in enumerate(order, 1)]
+    for post in rows:
+        saved(server.folder, post, "p0.jpg").write_bytes(gif(2))
+    main = FakeBot()
+    add_bots(main, 2)
+    person(10001, 1)
+    person(10002, 2)
+    mirror = Mirror(CHAT, 600, main, FakeQQ({"": (rows[::-1], "")}), saved=server.saved)
+    assert not mirror.fetch_page()
+    bots = {bot.id: bot for bot in mirror.bots}
+
+    assert mirror.send_next(bots[other]) and mirror.send_next(bots[other])
+    assert mirror.send_next(bots[busy])  # its fifth GIF
+    with pytest.raises(NoRoom) as error:
+        mirror.send_next(bots[busy])
+    assert error.value.args[0] == pytest.approx(200, abs=10)  # until 5 minutes after the first of the 5
+    assert sent_by(main) == [("t2", other), ("t4", other), ("t1", busy)]
+
+    MsgLog.delete().where(MsgLog.time == now - datetime.timedelta(seconds=100)).execute()
+    assert mirror.send_next(bots[busy])
 
 
 def test_uploaded_videos_have_the_shape_and_length_the_feed_gives(etm, server):
