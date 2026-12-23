@@ -57,7 +57,7 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   new message as invalid, it is sent again with its GIFs as still pictures. An edit of a post's message that Telegram
   refuses as invalid is not sent again: the message stays as it is, with the reason in `error`.
 - To leave some of these GIFs to ETM's own messages, a bot sends a post with moving GIFs only if they and those it sent
-  for the plugin in the last 5 minutes are at most 6. A post with more than 6 goes out when the bot sent none in that
+  for the plugin in the last 5 minutes are at most 3. A post with more than 3 goes out when the bot sent none in that
   time. While a post waits for this, the other posts of the same bot wait too, and the other bots go on.
 - An uploaded video is sent with its length and the width and height of its cover, as far as the feed has them.
   Without them Telegram shows large videos as a square.
@@ -69,7 +69,7 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   works, its still picture is sent, which can be saved under the same place.
 - A post that Telegram refuses, or whose topic or topic's first message it refuses, is left out with the reason in
   `error`, and the next post is sent. When a post fails in another way, for example because a large upload takes too
-  long, it is tried again a minute later, or 5 minutes later if it has 4 or more moving GIFs, as Telegram may have
+  long, it is tried again a minute later, or 5 minutes later if it has 2 or more moving GIFs, as Telegram may have
   counted them. The plugin first makes a small call to Telegram (the group shows the bot as typing). If that fails as
   well, there is an outage: the post waits for its end, however long it takes. If it works, the try counts: after 3 of
   them the post is sent without its saved videos and with its GIFs as still pictures, then as text only, and if that
