@@ -16,11 +16,13 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   not provide the content and links to the original.
 - Posts go out through ETM's main bot and all its auxiliary bots that are enabled and in the group, side by side. Each
   bot starts its messages 4 seconds apart. Each poster keeps one bot, so that their posts stay in order: at their next
-  post they get the bot whose posters have the fewest posts. A bot sends its posters' oldest post among the 100 oldest
-  that wait, so the topics stay close to each other in time. When a bot is disabled or no longer in the group, the main
-  bot sends for its posters until it is back. While ETM is still asking Telegram whether a bot is in the group, the
-  posts of its posters wait. Topics, their first messages, pins and edits are left to the main bot. When Telegram
-  refuses a bot for sending too fast, the log says which one, by its Telegram ID, and how long the plugin waits.
+  post they get the bot whose posters have the fewest posts. ETM sends most of its GIFs with the main bot and the first
+  auxiliary bot in the order of their IDs as text. A poster with a picture that the feed marks as a GIF gets one of the
+  other bots, if there are at least two. A bot sends its posters' oldest post among the 100 oldest that wait, so the
+  topics stay close to each other in time. When a bot is disabled or no longer in the group, the main bot sends for its
+  posters until it is back. While ETM is still asking Telegram whether a bot is in the group, the posts of its posters
+  wait. Topics, their first messages, pins and edits are left to the main bot. When Telegram refuses a bot for sending
+  too fast, the log says which one, by its Telegram ID, and how long the plugin waits.
 - A post sent more than an hour after it was posted starts with its time in Beijing time (`YYYY-MM-DD HH:MM:SS`,
   monospace). Messages of the first full read's posts sent by a version without this line are edited to add it, one
   every 4 seconds while the main bot has no post to send, because none is left for it or because a read is under way.
@@ -57,8 +59,10 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   new message as invalid, it is sent again with its GIFs as still pictures. An edit of a post's message that Telegram
   refuses as invalid is not sent again: the message stays as it is, with the reason in `error`.
 - To leave some of these GIFs to ETM's own messages, a bot sends a post with moving GIFs only if they and those it sent
-  for the plugin in the last 5 minutes are at most 6. A post with more than 6 goes out when the bot sent none in that
-  time. While a post waits for this, the other posts of the same bot wait too, and the other bots go on.
+  for the plugin in the last 5 minutes are at most 3. A post with more than 3 goes out when the bot sent none in that
+  time. A bot that sent 5 or more GIFs in that time, those for ETM included, sends no post with moving GIFs either. The
+  plugin counts ETM's GIFs in ETM's message log; of a message into which ETM merged several, it counts at most one.
+  While a post waits for this, the other posts of the same bot wait too, and the other bots go on.
 - An uploaded video is sent with its length and the width and height of its cover, as far as the feed has them.
   Without them Telegram shows large videos as a square.
 - For each message the plugin copies the saved files, 4 at a time, to unnamed temporary files, which are gone when it is
@@ -69,7 +73,7 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   works, its still picture is sent, which can be saved under the same place.
 - A post that Telegram refuses, or whose topic or topic's first message it refuses, is left out with the reason in
   `error`, and the next post is sent. When a post fails in another way, for example because a large upload takes too
-  long, it is tried again a minute later, or 5 minutes later if it has 4 or more moving GIFs, as Telegram may have
+  long, it is tried again a minute later, or 5 minutes later if it has 2 or more moving GIFs, as Telegram may have
   counted them. The plugin first makes a small call to Telegram (the group shows the bot as typing). If that fails as
   well, there is an outage: the post waits for its end, however long it takes. If it works, the try counts: after 3 of
   them the post is sent without its saved videos and with its GIFs as still pictures, then as text only, and if that

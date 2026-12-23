@@ -38,7 +38,7 @@ from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, Time
 
 from efb_qzone import QzoneMirrorMiddleware
 from efb_qzone import mirror as mirror_module
-from efb_qzone.mirror import Bot, Mirror, Saved, Stopped
+from efb_qzone.mirror import Bot, Mirror, NoRoom, Saved, Stopped
 from efb_qzone.models import QzoneAuthor, QzonePost, create_tables
 from efb_qzone.render import render
 
@@ -1024,9 +1024,9 @@ def test_a_post_whose_moving_gif_telegram_does_not_take_is_sent_with_all_its_pic
     ]
 
 
-def test_a_bot_sends_at_most_6_gifs_in_5_minutes_or_one_post_with_more(etm, monkeypatch, server):
+def test_a_bot_sends_at_most_3_gifs_in_5_minutes_or_one_post_with_more(etm, monkeypatch, server):
     clock, starts = [0.0], []
-    refusals = {2: BadRequest("Rich_message_video_invalid"), 7: RetryAfter(20)}  # by the number of GIFs, once each
+    refusals = {1: BadRequest("Rich_message_video_invalid"), 4: RetryAfter(20)}  # by the number of GIFs, once each
 
     def wait(delay):
         assert delay != mirror_module.ERROR_DELAY
@@ -1041,11 +1041,11 @@ def test_a_bot_sends_at_most_6_gifs_in_5_minutes_or_one_post_with_more(etm, monk
             raise refusal
         return send(endpoint, api_kwargs, **timeouts)
 
-    rows = [row(f"g{number}", 10001, "昵称", number, "动图", number) for number in (4, 2, 1, 7, 3)]
+    counts = (2, 1, 1, 2, 4, 3)
+    rows = [row(f"g{order}", 10001, "昵称", order, "动图", count) for order, count in enumerate(counts, 1)]
     for order, post in enumerate(rows, 1):
-        post["comm"]["time"] = order
         for number in range(len(post["pic"]["picdata"])):
-            saved(server.folder, post, f"p{number}.jpg").write_bytes(gif(2 if order < 5 else 1))
+            saved(server.folder, post, f"p{number}.jpg").write_bytes(gif(2 if order < 6 else 1))
     person(10001, 1)
     bot = FakeBot()
     send, bot.do_api_request = bot.do_api_request, request
@@ -1056,14 +1056,59 @@ def test_a_bot_sends_at_most_6_gifs_in_5_minutes_or_one_post_with_more(etm, monk
     mirror.send_loop(mirror.main)
 
     assert starts == [
-        (0, ("animation", 4)),
-        (10, ("animation", 2)),  # refused, but Telegram counts these GIFs too
-        (20, ("photo", 2)),
-        (310, ("animation", 1)),  # 5 minutes after the end of the call with 4
-        (620, ("animation", 7)),  # 5 minutes after the last GIF; refused for 20 s, so Telegram has not taken these
-        (650, ("animation", 7)),
-        (660, ("photo", 3)),
+        (0, ("animation", 2)),
+        (10, ("animation", 1)),  # refused, but Telegram counts this GIF too
+        (20, ("photo", 1)),
+        (310, ("animation", 1)),  # 5 minutes after the end of the call with 2
+        (320, ("animation", 2)),  # 5 minutes after the end of the refused call
+        (630, ("animation", 4)),  # 5 minutes after the last GIF; refused for 20 s, so Telegram has not taken these
+        (660, ("animation", 4)),
+        (670, ("photo", 3)),
     ]
+
+
+@pytest.mark.parametrize(("busy", "other"), [(1, 2), (2, 1)], ids=["main bot", "auxiliary bot"])
+def test_a_bot_that_sent_5_gifs_in_5_minutes_counting_those_for_etm_sends_no_more(etm, server, busy, other):
+    ids, now = itertools.count(100), datetime.datetime.now()
+
+    def log(bot_id, kind, *ages):
+        for age in ages:
+            MsgLog.create(
+                master_msg_id=f"-1001112223334.{next(ids)}",
+                slave_message_id="m",
+                text="",
+                slave_origin_uid="milkice.qq private_10003",
+                media_type=kind,
+                msg_type="Image",
+                sent_to="blueset.telegram",
+                sender_bot_id=None if bot_id == 1 else str(bot_id),
+                time=now - datetime.timedelta(seconds=age),
+            )
+
+    log(busy, "Animation", 90, 100, 60, 80)
+    log(other, "Animation", 310, 320, 330, 340, 350)
+    log(other, "Photo", 60, 70, 80, 90, 100)
+    order = [busy, other, busy, other]
+    rows = [row(f"t{time}", 10000 + bot_id, "昵称", time, "动图", 1) for time, bot_id in enumerate(order, 1)]
+    for post in rows:
+        saved(server.folder, post, "p0.jpg").write_bytes(gif(2))
+    main = FakeBot()
+    add_bots(main, 2)
+    person(10001, 1)
+    person(10002, 2)
+    mirror = Mirror(CHAT, 600, main, FakeQQ({"": (rows[::-1], "")}), saved=server.saved)
+    assert not mirror.fetch_page()
+    bots = {bot.id: bot for bot in mirror.bots}
+
+    assert mirror.send_next(bots[other]) and mirror.send_next(bots[other])
+    assert mirror.send_next(bots[busy])  # its fifth GIF
+    with pytest.raises(NoRoom) as error:
+        mirror.send_next(bots[busy])
+    assert error.value.args[0] == pytest.approx(200, abs=10)  # until 5 minutes after the first of the 5
+    assert sent_by(main) == [("t2", other), ("t4", other), ("t1", busy)]
+
+    MsgLog.delete().where(MsgLog.time == now - datetime.timedelta(seconds=100)).execute()
+    assert mirror.send_next(bots[busy])
 
 
 def test_uploaded_videos_have_the_shape_and_length_the_feed_gives(etm, server):
@@ -1326,6 +1371,30 @@ def test_each_person_has_one_bot_also_after_a_restart_and_their_posts_stay_in_or
     with sending(mirror, monkeypatch):
         until(lambda: len(sent_by(main)) == len(rows) + 2)
     assert sorted(sent_by(main)[-2:]) == [("p13", 1), ("p14", 2)]
+
+
+@pytest.mark.parametrize(
+    ("bot_ids", "owners"),
+    [((30, 200, 4), {11: 30, 12: 1, 13: 4, 14: 200}), ((30, 200), {11: 1, 12: 30, 13: 200, 14: 30})],
+    ids=["two other bots", "one other bot"],
+)
+def test_people_with_gifs_get_none_of_the_two_bots_that_etm_uses_most_if_there_are_two_others(etm, bot_ids, owners):
+    marked = {"picdata": [picture(0), picture(1) | {"type": 2}]}
+    rows = [
+        row("p1", 11, "昵称", 1, "说说"),
+        row("p2", 12, "昵称", 2, "说说", 2),
+        row("p3", 13, "昵称", 3, "转发", original={"cell_pic": marked}),
+        row("p4", 14, "昵称", 4, "说说", vote={"type": 2}),
+        row("p5", 11, "昵称", 5, "动图", pic=marked),
+    ]
+    main = FakeBot()
+    add_bots(main, *bot_ids)  # ETM's order is 200, 30, 4
+    mirror = Mirror(CHAT, 600, main, FakeQQ({"": (rows[::-1], "")}))
+    assert not mirror.fetch_page()
+    while any(mirror.send_next(bot) for bot in mirror.bots):
+        pass
+
+    assert dict(QzoneAuthor.select(QzoneAuthor.uin, QzoneAuthor.bot_id).tuples()) == owners
 
 
 @pytest.mark.parametrize("gone", ["disabled", "not a member", "forbidden"])
