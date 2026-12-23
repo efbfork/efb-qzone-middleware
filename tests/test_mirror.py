@@ -900,6 +900,52 @@ def test_saved_pictures_are_uploaded_or_sent_by_link_if_telegram_refuses_the_fil
     assert warnings(caplog, "is sent") == [f"QQ Zone post {QzonePost.get(QzonePost.time == 4).id} {reason}"]
 
 
+def test_saved_pictures_over_telegrams_limits_are_uploaded_as_documents_below_the_others(etm, monkeypatch, server):
+    gif, megabytes = io.BytesIO(), 1024 * 1024
+    Image.new("P", (30, 20)).save(gif, "GIF")
+    files = [  # each picture over a limit is followed by one just within it
+        png(1000, 9001),
+        png(1000, 9000),
+        png(2001, 100),
+        png(2000, 100),
+        gif.getvalue().ljust(10 * megabytes + 1, b"\0"),
+        gif.getvalue().ljust(10 * megabytes, b"\0"),
+    ]
+    rows = [row("l1", 10001, "昵称A", 1, "六张", 6), row("l2", 10001, "昵称A", 2, "一张", 1)]
+    for post, saved_files in zip(rows, (files, files[:1])):
+        for number, data in enumerate(saved_files):
+            saved(server.folder, post, f"p{number}.jpg").write_bytes(data)
+    bot = FakeBot()
+    mirror = Mirror(CHAT, 600, bot, FakeQQ({"": (rows[::-1], "")}), saved=server.saved)
+    assert not mirror.fetch_page()
+    assert mirror.send_next(mirror.main) and mirror.send_next(mirror.main)
+    send = bot.do_api_request
+
+    def refuse_files(endpoint, api_kwargs, **timeouts):
+        if "p0" in api_kwargs:
+            raise BadRequest("Photo_invalid_dimensions")
+        return send(endpoint, api_kwargs, **timeouts)
+
+    bot.do_api_request = refuse_files
+    QzonePost.update(message_id=None).where(QzonePost.time == 1).execute()
+    assert mirror.send_next(mirror.main)
+
+    def photos(*numbers):
+        return "".join(f'<img src="tg://photo?id=p{number}"/>' for number in numbers)
+
+    def documents(*numbers):
+        return "".join(f'<tg-document src="tg://document?id=p{number}"></tg-document>' for number in numbers)
+
+    (many, uploads), (one, _), (linked, _) = [(rich, sent) for *_, rich, sent in bot.sends[1:]]
+    assert many["html"].endswith(f"<tg-collage>{photos(1, 3, 5)}</tg-collage>{documents(0, 2, 4)}")
+    assert [item["media"]["type"] for item in many["media"]] == ["document", "photo"] * 3
+    assert [file.filename for file in uploads.values()] == ["p0.png", "p1.jpg", "p2.png", "p3.jpg", "p4.gif", "p5.jpg"]
+    assert [file.input_file_content for file in uploads.values()] == files
+    assert one["html"].endswith(f"<p>一张</p>{documents(0)}")
+    assert linked["html"].endswith(f"<tg-collage>{photos(*range(6))}</tg-collage>")
+    assert {(item["media"]["type"], item["media"]["media"][:8]) for item in linked["media"]} == {("photo", "https://")}
+
+
 @pytest.mark.parametrize("trouble", [503, 404, "silent", "cut", "login"])
 def test_posts_wait_while_the_server_of_saved_files_does_not_give_them(etm, monkeypatch, server, caplog, trouble):
     rows = [row("w1", 10001, "昵称A", 1, "要修改", 1), row("w2", 10001, "昵称A", 2, "要发送", 1)]

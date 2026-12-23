@@ -81,9 +81,13 @@ def photos(picdata, prefix: str, stills: frozenset[str]) -> list[Media]:
     return items
 
 
-def media_html(items: list[Media], dropped: frozenset[str]) -> str:
-    shown = [item.tag() for item in items if item.id not in dropped]
-    html = shown[0] if len(shown) == 1 else f"<tg-collage>{''.join(shown)}</tg-collage>" if shown else ""
+def media_html(items: list[Media], dropped: frozenset[str], documents: frozenset[str]) -> str:
+    shown = [item for item in items if item.id not in dropped]
+    group = [item.tag() for item in shown if item.id not in documents]
+    html = group[0] if len(group) == 1 else f"<tg-collage>{''.join(group)}</tg-collage>" if group else ""
+    for item in shown:  # below the group: Telegram Desktop and iOS do not show a document inside one
+        if item.id in documents:
+            html += f'<tg-document src="tg://document?id={item.id}"></tg-document>'
     lost = len(items) - len(shown)
     return html + (f"<p><i>[{lost} 个图片或视频无法加载]</i></p>" if lost else "")
 
@@ -110,15 +114,17 @@ def render(
     dropped: frozenset[str] = frozenset(),
     plain: bool = False,
     stills: frozenset[str] = frozenset(),
+    documents: frozenset[str] = frozenset(),
 ):
     """The HTML and its media for one feed row; ``dated`` starts it with the post's time, ``dropped`` media show as a
-    note, ``plain`` drops custom emoji, videos in ``stills`` show as their still picture."""
+    note, ``plain`` drops custom emoji, videos in ``stills`` show as their still picture, pictures in ``documents`` as
+    files."""
     blocks: list[str] = []
     media: list[Media] = []
 
     def add_media(items: list[Media]) -> None:
         media.extend(items)
-        blocks.append(media_html(items, dropped))
+        blocks.append(media_html(items, dropped, documents))
 
     comm = post.get("comm") or {}
     if remark := (post.get("remark") or {}).get("remark"):  # album uploads: "上传了1张照片到相册《…》"
@@ -169,7 +175,12 @@ def render(
 
 
 def render_intro(
-    uin: int, name: str, link: tuple[str, str] | None, dropped: frozenset[str] = frozenset(), plain: bool = False
+    uin: int,
+    name: str,
+    link: tuple[str, str] | None,
+    dropped: frozenset[str] = frozenset(),
+    plain: bool = False,
+    documents: frozenset[str] = frozenset(),
 ):
     """The first, pinned message of a poster's topic: avatar, nickname, QQ number and where the chat with them is."""
     avatar = Media("a0", "photo", f"https://q1.qlogo.cn/g?b=qq&nk={uin}&s=640")
@@ -177,4 +188,4 @@ def render_intro(
         chat = f'<p>和 TA 的聊天：<a href="{escape(link[0])}">{escape(link[1])}</a></p>'
     else:
         chat = "<p>没有找到和 TA 的聊天。</p>"
-    return f"{media_html([avatar], dropped)}<h3>{escape(name)}</h3><p>QQ：{uin}</p>{chat}", [avatar]
+    return f"{media_html([avatar], dropped, documents)}<h3>{escape(name)}</h3><p>QQ：{uin}</p>{chat}", [avatar]
