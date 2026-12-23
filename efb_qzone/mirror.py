@@ -16,7 +16,7 @@ from base64 import b64encode
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from http.client import HTTPResponse
 from io import BytesIO
@@ -50,16 +50,24 @@ ERROR_DELAY = 60
 FEED_TIMEOUT = 90
 STOP_WAIT = 300  # seconds; EFB's stop waits at most this long for the calls to Telegram under way
 MAX_REFUSALS = 5  # refused or failed reads of one saved page in a row before it is given up
-MAX_TRIES = 3  # tries that fail while Telegram answers other calls; then a post goes without its saved videos
+MAX_TRIES = 3  # failed tries while Telegram answers other calls; then a post goes without saved videos or moving GIFs
 MAX_DOWNLOAD = 50 * 1024 * 1024  # bytes; larger pictures or videos are not downloaded, as they are kept in memory
 MAX_PHOTO = 10 * 1024 * 1024  # bytes; Telegram takes a larger picture only as a document
+MIN_GIF = 10 * 1024  # bytes; Telegram refuses a message that shows a smaller GIF as an animation
+MAX_GIFS = 10  # animations in one message; Telegram takes no more uploaded GIFs from a bot in 5 minutes
+GIF_WINDOW = 300  # seconds; these 5 minutes
+GIF_SHARE = 6  # GIFs a bot sends in them, to leave some to ETM; a post with more goes when there were none before it
 TOPIC_NAME_LIMIT = 128
-EXTENSIONS = {"photo": "jpg", "video": "mp4"}
+EXTENSIONS = {"photo": "jpg", "video": "mp4", "animation": "gif"}
 MIME_TYPES = {"photo": "image/", "video": "video/"}
 
 
 class Stopped(Exception):
     """EFB is stopping, so no more calls to Telegram may start."""
+
+
+class NoRoom(Exception):
+    """The bot has sent too many GIFs for the post to go out now; the argument says how many seconds it must wait."""
 
 
 class Unconfirmed(Exception):
@@ -97,6 +105,19 @@ def document_type(file: bytes | BinaryIO) -> str | None:
         data.seek(0)
     short, long = sorted(image.size)
     return image.format.lower() if size > MAX_PHOTO or short + long > 10000 or long > 20 * short else None
+
+
+def moves(file: bytes | BinaryIO) -> bool:
+    """Whether the file is a GIF with more than one frame that Telegram takes as an animation."""
+    data = BytesIO(file) if isinstance(file, bytes) else file
+    size = data.seek(0, os.SEEK_END)
+    try:
+        image = Image.open(data)
+        return size >= MIN_GIF and image.format == "GIF" and image.is_animated and not document_type(file)
+    except Exception:  # noqa: BLE001 - not a picture: Telegram's answer to it decides
+        return False
+    finally:
+        data.seek(0)
 
 
 def confirmed(item: Media) -> bytes:
@@ -167,6 +188,7 @@ class Bot:
         self.copies = ExitStack()  # the open copies of saved files, closed after each send
         self.pacing = threading.Lock()  # the other bots' threads call the main bot too, for topics
         self.last_send = 0.0
+        self.gifs: list[float] = []  # when the calls with its latest GIFs ended, one entry for each GIF
 
     def usable(self, chat: int) -> bool | None:
         """Whether the bot can send in the group; None while ETM is still asking Telegram."""
@@ -333,6 +355,8 @@ class Mirror:
                     delay = 0 if self.send_next(bot) or (bot is self.main and self.date_next()) else IDLE_DELAY
             except Stopped:
                 return
+            except NoRoom as error:
+                delay = error.args[0]
             except RetryAfter as error:
                 retry = error.retry_after
                 delay = retry.total_seconds() if isinstance(retry, datetime.timedelta) else float(retry)
@@ -413,15 +437,15 @@ class Mirror:
         return True
 
     def send_post(self, bot: Bot, post: QzonePost, thread_id: int, build) -> int:
-        """Send a post and return its message's id. After MAX_TRIES failed tries it goes without its saved videos, and
-        after one more as text only."""
+        """Send a post and return its message's id. After MAX_TRIES failed tries it goes without its saved videos and
+        with its GIFs as still pictures, and after one more as text only."""
         tries = self.tries[post.id]
         if tries < MAX_TRIES:
             return self.send_rich(bot, thread_id, build, post=post)
         media = frozenset(item.id for item in build()[1])
         if tries == MAX_TRIES:
             log.warning("QQ Zone post %s: trying without its saved videos after %d failed tries", post.id, tries)
-            return self.send_rich(bot, thread_id, partial(build, stills=media), post=post)
+            return self.send_rich(bot, thread_id, partial(build, stills=media), post=post, moving=False)
         log.warning("QQ Zone post %s is sent without media or custom emoji after %d failed tries", post.id, tries)
         return self._send(bot, thread_id, partial(build, dropped=media, plain=True), [], {}, None)
 
@@ -601,6 +625,7 @@ class Mirror:
         edit: int | None = None,
         post: QzonePost | None = None,
         whole: bool = False,
+        moving: bool = True,
     ) -> int:
         """Send ``build()`` as a rich message, or put it in place of the message ``edit``, and return its id.
 
@@ -608,6 +633,9 @@ class Mirror:
         not saved, or else replaced by their still pictures. Telegram fetches the other media from their URLs. If it
         cannot, they are downloaded and uploaded, leaving out those that cannot be downloaded. If Telegram still
         refuses, it gets the URLs of the saved files too, and then the message goes without media or custom emoji.
+        GIFs move only in the first of these calls, and only with ``moving``: Telegram counts the GIFs of a refused call
+        too, so a second call with them could end in a wait, after which the message would start over, again and again.
+        ``NoRoom`` is raised before it if the bot has sent too many GIFs shortly before.
         With ``whole``, nothing is left out, and Telegram gets no URLs but the files confirmed here: ``Unconfirmed`` or
         Telegram's refusal is raised instead.
         """
@@ -628,16 +656,28 @@ class Mirror:
             files |= self.saved_files(bot, post, [item for item in media if item.id in stills])
         if whole:
             files |= {item.id: confirmed(item) for item in media if item.id not in files}
+        gifs = [item for item in media if moving and item.id in files and moves(files[item.id])][:MAX_GIFS]
+        first = [replace(item, kind="animation") if item in gifs else item for item in media]
+        if gifs:
+            now, others = time.monotonic(), max(0, GIF_SHARE - len(gifs))
+            bot.gifs = [at for at in bot.gifs if at > now - GIF_WINDOW]
+            if len(bot.gifs) > others:
+                raise NoRoom(bot.gifs[-others - 1] + GIF_WINDOW - now)
         try:
-            return self._send(bot, thread_id, build, media, files, edit)
+            return self._send(bot, thread_id, build, first, files, edit)
         except BadRequest as error:
             if edit and "not modified" in str(error):  # the same edit went through before, e.g. before a timeout
                 return edit
             if whole:
                 raise
             refused = error
+        except RetryAfter:  # refused for sending too fast: Telegram has not taken these GIFs
+            gifs = []
+            raise
+        finally:
+            bot.gifs.extend([time.monotonic()] * len(gifs))
         shown = build
-        if len(files) < len(media):
+        if gifs or len(files) < len(media):
             files |= {item.id: data for item in media if item.id not in files and (data := download(item.url))}
             dropped = frozenset(item.id for item in media if item.id not in files)
             if dropped:
@@ -658,7 +698,7 @@ class Mirror:
         if any(item.still for item in media):  # their files may be at fault, e.g. too large together
             log.warning("QQ Zone %s: its videos are sent as their still pictures after: %s", name, refused)
             stills = frozenset(item.id for item in media)
-            return self.send_rich(bot, thread_id, partial(build, stills=stills), edit, post)
+            return self.send_rich(bot, thread_id, partial(build, stills=stills), edit, post, moving=False)
         plain = partial(build, dropped=frozenset(item.id for item in media), plain=True)
         if not media and plain()[0] == html:
             raise refused
@@ -682,7 +722,11 @@ class Mirror:
             raise BadRequest("Files too large to upload")
         pictures = [item.id for item in media if item.kind == "photo" and item.id in files]
         documents = {name: kind for name in pictures if (kind := document_type(files[name]))}
-        rich: dict = {"html": build(documents=frozenset(documents))[0]}
+        html = build(documents=frozenset(documents))[0]
+        for item in media:
+            if item.kind == "animation":  # a picture in the HTML, but Telegram wants it named like a video
+                html = html.replace(replace(item, kind="photo").tag(), item.tag())
+        rich: dict = {"html": html}
         uploads = {}
         if media:
             rich["media"] = []

@@ -13,6 +13,7 @@ import tempfile
 import threading
 import urllib.request
 from base64 import b64encode
+from collections import Counter
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from http.client import HTTPResponse
@@ -279,6 +280,14 @@ def answer_downloads(monkeypatch, answers: dict[str, tuple[str, bytes, int]]) ->
 def png(width: int, height: int) -> bytes:
     file = io.BytesIO()
     Image.new("RGB", (width, height)).save(file, "PNG")
+    return file.getvalue()
+
+
+def gif(frames: int, width: int = 160) -> bytes:
+    """A GIF of noise; one frame of the usual width has about 20 KB."""
+    first, *others = [Image.effect_noise((width, 120), 90) for _ in range(frames)]
+    file = io.BytesIO()
+    first.save(file, "GIF", save_all=True, append_images=others)
     return file.getvalue()
 
 
@@ -901,15 +910,14 @@ def test_saved_pictures_are_uploaded_or_sent_by_link_if_telegram_refuses_the_fil
 
 
 def test_saved_pictures_over_telegrams_limits_are_uploaded_as_documents_below_the_others(etm, monkeypatch, server):
-    gif, megabytes = io.BytesIO(), 1024 * 1024
-    Image.new("P", (30, 20)).save(gif, "GIF")
+    megabytes = 1024 * 1024
     files = [  # each picture over a limit is followed by one just within it
         png(1000, 9001),
         png(1000, 9000),
         png(2001, 100),
         png(2000, 100),
-        gif.getvalue().ljust(10 * megabytes + 1, b"\0"),
-        gif.getvalue().ljust(10 * megabytes, b"\0"),
+        gif(2).ljust(10 * megabytes + 1, b"\0"),  # a document although it moves
+        gif(1).ljust(10 * megabytes, b"\0"),
     ]
     rows = [row("l1", 10001, "昵称A", 1, "六张", 6), row("l2", 10001, "昵称A", 2, "一张", 1)]
     for post, saved_files in zip(rows, (files, files[:1])):
@@ -944,6 +952,118 @@ def test_saved_pictures_over_telegrams_limits_are_uploaded_as_documents_below_th
     assert one["html"].endswith(f"<p>一张</p>{documents(0)}")
     assert linked["html"].endswith(f"<tg-collage>{photos(*range(6))}</tg-collage>")
     assert {(item["media"]["type"], item["media"]["media"][:8]) for item in linked["media"]} == {("photo", "https://")}
+
+
+def test_a_saved_gif_that_moves_is_sent_as_an_animation_among_the_other_pictures(etm, server):
+    small, webp = gif(2, width=20), io.BytesIO()  # Telegram takes neither as an animation
+    Image.effect_noise((160, 120), 90).save(webp, "WEBP", save_all=True, append_images=[Image.new("L", (160, 120))])
+    post, files = row("g1", 10001, "昵称A", 1, "动图", 4), [png(30, 20), gif(3), small, webp.getvalue()]
+    for number, data in enumerate(files):
+        saved(server.folder, post, f"p{number}.jpg").write_bytes(data)
+    bot = FakeBot()
+    drain(Mirror(CHAT, 600, bot, FakeQQ({"": ([post], "")}), saved=server.saved))
+
+    _, _, _, rich, uploads = bot.sends[-1]
+    assert rich["html"].endswith(
+        '<tg-collage><img src="tg://photo?id=p0"/><video src="tg://video?id=p1"></video>'
+        '<img src="tg://photo?id=p2"/><img src="tg://photo?id=p3"/></tg-collage>'
+    )
+    assert [item["media"]["type"] for item in rich["media"]] == ["photo", "animation", "photo", "photo"]
+    assert [file.filename for file in uploads.values()] == ["p0.jpg", "p1.gif", "p2.jpg", "p3.jpg"]
+    assert [file.input_file_content for file in uploads.values()] == files
+
+
+def test_a_saved_gif_with_one_frame_is_sent_as_a_photo(etm, server):
+    post = row("g2", 10001, "昵称A", 1, "不动的图", 1)
+    saved(server.folder, post, "p0.jpg").write_bytes(gif(1))
+    bot = FakeBot()
+    drain(Mirror(CHAT, 600, bot, FakeQQ({"": ([post], "")}), saved=server.saved))
+
+    rich = bot.sends[-1][3]
+    assert rich["html"].endswith('<p>不动的图</p><img src="tg://photo?id=p0"/>')
+    assert rich["media"] == [{"id": "p0", "media": {"type": "photo", "media": "attach://p0"}}]
+
+
+@pytest.mark.parametrize(
+    ("second", "links", "failure", "calls"),
+    [
+        (picture(1), "qpic", BadRequest("Rich_message_video_invalid"), 1),
+        (clip(1), "photovideo", BadRequest("Rich_message_video_invalid"), 1),
+        (clip(1), "photovideo", TimedOut(), 3),
+    ],
+    ids=["refused", "refused, with a video", "timed out"],
+)
+def test_a_post_whose_moving_gif_telegram_does_not_take_is_sent_with_all_its_pictures_still(
+    etm, server, second, links, failure, calls
+):
+    post = row("g3", 10001, "昵称A", 1, "动图", pic={"picdata": [picture(0), second, picture(2)]})
+    pictures = {"p0": gif(3), "p1": b"still", "p2": png(30, 20)}
+    for name, data in pictures.items():
+        saved(server.folder, post, f"{name}.jpg").write_bytes(data)
+    saved(server.folder, post, "p1.mp4").write_bytes(b"refused")
+    bot = FakeBot()
+    bot.refuse_urls = links
+    send, moving = bot.do_api_request, []
+
+    def request(endpoint, api_kwargs, **timeouts):
+        if any(item["media"]["type"] == "animation" for item in api_kwargs["rich_message"].get("media", [])):
+            moving.append(api_kwargs["rich_message"])
+            raise failure
+        return send(endpoint, api_kwargs, **timeouts)
+
+    bot.do_api_request = request
+    mirror = Mirror(CHAT, 600, bot, FakeQQ({"": ([post], "")}), saved=server.saved)
+    assert not mirror.fetch_page()
+    run_send_loop(mirror)
+
+    assert len(moving) == calls  # Telegram counts the GIFs of each call for its limit, refused or not
+    _, _, _, rich, uploads = bot.sends[-1]
+    assert {key: file.input_file_content for key, file in uploads.items()} == pictures
+    assert [item["media"] for item in rich["media"]] == [
+        {"type": "photo", "media": f"attach://{name}"} for name in pictures
+    ]
+
+
+def test_a_bot_sends_at_most_6_gifs_in_5_minutes_or_one_post_with_more(etm, monkeypatch, server):
+    clock, starts = [0.0], []
+    refusals = {2: BadRequest("Rich_message_video_invalid"), 7: RetryAfter(20)}  # by the number of GIFs, once each
+
+    def wait(delay):
+        assert delay != mirror_module.ERROR_DELAY
+        clock[0] += delay
+        return delay == mirror_module.IDLE_DELAY
+
+    def request(endpoint, api_kwargs, **timeouts):
+        kinds = Counter(item["media"]["type"] for item in api_kwargs["rich_message"]["media"])
+        starts.append((clock[0], *kinds.items()))
+        clock[0] += 10
+        if refusal := refusals.pop(kinds["animation"], None):
+            raise refusal
+        return send(endpoint, api_kwargs, **timeouts)
+
+    rows = [row(f"g{number}", 10001, "昵称", number, "动图", number) for number in (4, 2, 1, 7, 3)]
+    for order, post in enumerate(rows, 1):
+        post["comm"]["time"] = order
+        for number in range(len(post["pic"]["picdata"])):
+            saved(server.folder, post, f"p{number}.jpg").write_bytes(gif(2 if order < 5 else 1))
+    person(10001, 1)
+    bot = FakeBot()
+    send, bot.do_api_request = bot.do_api_request, request
+    mirror = Mirror(CHAT, 600, bot, FakeQQ({"": (rows[::-1], "")}), saved=server.saved)
+    assert not mirror.fetch_page()
+    monkeypatch.setattr(mirror_module, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: 0))
+    mirror.stopped = SimpleNamespace(wait=wait, is_set=lambda: False)
+    mirror.send_loop(mirror.main)
+
+    assert starts == [
+        (0, ("animation", 4)),
+        (10, ("animation", 2)),  # refused, but Telegram counts these GIFs too
+        (20, ("photo", 2)),
+        (310, ("animation", 1)),  # 5 minutes after the end of the call with 4
+        (620, ("animation", 7)),  # 5 minutes after the last GIF; refused for 20 s, so Telegram has not taken these
+        (650, ("animation", 7)),
+        (660, ("photo", 3)),
+    ]
 
 
 def test_uploaded_videos_have_the_shape_and_length_the_feed_gives(etm, server):
