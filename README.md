@@ -21,8 +21,9 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   other bots, if there are at least two. A bot sends its posters' oldest post among the 100 oldest that wait, so the
   topics stay close to each other in time. When a bot is disabled or no longer in the group, the main bot sends for its
   posters until it is back. While ETM is still asking Telegram whether a bot is in the group, the posts of its posters
-  wait. Topics, their first messages, pins and edits are left to the main bot. When Telegram refuses a bot for sending
-  too fast, the log says which one, by its Telegram ID, and how long the plugin waits.
+  wait. Topics, their first messages, pins and edits are left to the main bot, except in a new topic that Telegram does
+  not know for it (see below). When Telegram refuses a bot for sending too fast, the log says which one, by its Telegram
+  ID, and how long the plugin waits.
 - A post sent more than an hour after it was posted starts with its time in Beijing time (`YYYY-MM-DD HH:MM:SS`,
   monospace). Messages of the first full read's posts sent by a version without this line are edited to add it, one
   every 4 seconds while the main bot has no post to send, because none is left for it or because a read is under way.
@@ -81,8 +82,11 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
 - Telegram may not know a topic yet some seconds after making it, and refuse a message there with `message thread not
   found`. If the topic was made less than 10 minutes ago, or still has no first message or no post, the poster's posts
   wait and are tried again a minute later, while those of the others go on. The log has a warning for each such try.
-  10 minutes after the first such answer the posts are left out, as for any other refusal. After a restart of EFB the 10
-  minutes start again.
+  A bot refused in this way may be refused in that topic for as long as the Bot API server runs, while another bot is
+  not. So if the refused bot has sent nothing there yet, the poster gets another bot for good, chosen as above, and each
+  bot gets its try. If the main bot is the one refused, the poster's bot also sends the topic's first message, which
+  then stays without a pin, as the main bot cannot pin it. Once all bots were refused and 10 minutes are over since
+  the first such answer, the posts are left out, as for any other refusal. After a restart of EFB all this starts again.
 - When EFB stops, the plugin starts no more calls to Telegram and waits for those under way, so that their results are
   saved before ETM shuts down and no message is sent again after the restart. That is a matter of seconds, or at
   most 5 minutes if Telegram or the server of saved files does not answer; the stop time limit of EFB's service
