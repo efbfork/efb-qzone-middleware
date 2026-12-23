@@ -80,8 +80,9 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   them the post is sent without its saved videos and with its GIFs as still pictures, then as text only, and if that
   fails too it is left out.
 - Telegram may not know a topic yet some seconds after making it, and refuse a message there with `message thread not
-  found`. If the topic was made less than 10 minutes ago, or still has no first message or no post, the poster's posts
-  wait and are tried again a minute later, while those of the others go on. The log has a warning for each such try.
+  found`. So the plugin sends nothing into a topic in its first 10 seconds. If a message is refused in this way all the
+  same, and the topic was made less than 10 minutes ago, or still has no first message or no post, the poster's posts
+  wait and are tried again a minute later. The log has a warning for each such try. The posts of the others go on.
   A bot refused in this way may be refused in that topic for as long as the Bot API server runs, while another bot is
   not. So if the refused bot has sent nothing there yet, the poster gets another bot for good, chosen as above, and each
   bot gets its try. If the main bot is the one refused, the poster's bot also sends the topic's first message, which

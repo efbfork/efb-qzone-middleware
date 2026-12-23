@@ -191,6 +191,7 @@ class FakeBot:
 @pytest.fixture
 def etm(tmp_path, monkeypatch):
     monkeypatch.setattr(mirror_module, "SEND_INTERVAL", 0)
+    monkeypatch.setattr(mirror_module, "TOPIC_GAP", 0)
     database.initialize(SqliteDatabase(str(tmp_path / "tgdata.db")))
     database.create_tables([ChatAssoc, MsgLog, SlaveChatInfo, TopicAssoc])
     create_tables()
@@ -488,7 +489,7 @@ def test_a_pin_that_times_out_is_tried_again_before_the_post(etm):
     bot = FakeBot()
     bot.pin_errors = [TimedOut()]
     mirror = Mirror(CHAT, 600, bot, FakeQQ({"": ([A0], "")}))
-    assert not mirror.fetch_page()
+    assert not mirror.fetch_page() and mirror.send_next(mirror.main)
     with pytest.raises(TimedOut):
         mirror.send_next(mirror.main)
     drain(mirror)
@@ -926,7 +927,7 @@ def test_saved_pictures_over_telegrams_limits_are_uploaded_as_documents_below_th
     bot = FakeBot()
     mirror = Mirror(CHAT, 600, bot, FakeQQ({"": (rows[::-1], "")}), saved=server.saved)
     assert not mirror.fetch_page()
-    assert mirror.send_next(mirror.main) and mirror.send_next(mirror.main)
+    assert all(mirror.send_next(mirror.main) for _ in range(3))  # the topic and both posts
     send = bot.do_api_request
 
     def refuse_files(endpoint, api_kwargs, **timeouts):
@@ -1593,6 +1594,31 @@ def send_all(mirror: Mirror, clock: SimpleNamespace, bot: Bot | None = None) -> 
 
 
 @pytest.mark.parametrize("restart", [False, True], ids=["no restart", "restart"])
+def test_nothing_is_sent_into_a_topic_in_its_first_10_seconds(etm, monkeypatch, clock, caplog, restart):
+    monkeypatch.setattr(mirror_module, "TOPIC_GAP", 10)
+    main = FakeBot()
+    add_bots(main, 2)
+    person(12, 1)  # so person 11 gets the other bot
+    mirror = Mirror(CHAT, 600, main, qq := FakeQQ({"": ([*posts(11, 1, 3), *posts(12, 2)], "")}))
+    assert not mirror.fetch_page() and mirror.send_next(mirror.bots[1]) and mirror.send_next(mirror.main)
+    assert [entry[0] for entry in main.log] == ["topic", "send"] and sent_by(main) == [("p2", 1)]
+    if restart:
+        mirror = Mirror(CHAT, 600, main, qq)
+        clock.now = mirror_module.START_DELAY  # before which nothing is sent
+    else:
+        clock.now = 9
+        for bot in mirror.bots:
+            bot.uin = None
+        assert not any(mirror.send_next(bot) for bot in mirror.bots)
+        clock.now = 10
+    end = clock.now
+    take_turns(mirror, clock)
+    assert clock.now == end >= 10 and not warnings(caplog, "")
+    assert [entry[0] for entry in main.log] == ["topic", "send", "send", "pin", "send", "send"]
+    assert sent_by(main) == [("p2", 1), ("p1", 2), ("p3", 2)]
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["no restart", "restart"])
 @pytest.mark.parametrize(
     ("call", "number"),
     [("do_api_request", 1), ("pin_chat_message", 1), ("do_api_request", 2)],
@@ -1604,7 +1630,7 @@ def test_a_post_waits_until_telegram_knows_its_new_topic(etm, monkeypatch, clock
     person(12)
     rows = [row("p1", 11, "昵称", 1, "说说", 1), *posts(12, 2), *posts(11, 3)]
     mirror = Mirror(CHAT, 600, bot, qq := FakeQQ({"": (rows, "")}))
-    assert not mirror.fetch_page() and mirror.send_next(mirror.main)
+    assert not mirror.fetch_page() and mirror.send_next(mirror.main) and mirror.send_next(mirror.main)
     if restart:
         mirror = Mirror(CHAT, 600, bot, qq)
     else:  # the other person's post goes on, and the next one in the topic waits too
@@ -1680,6 +1706,7 @@ def test_another_bot_sends_all_in_a_new_topic_that_the_main_bot_is_refused_in(et
     rows = [row("p1", 11, "昵称", 1, "说说", 1), *posts(12, 2, 4), *posts(13, 3, 6, 7, 8), *posts(11, 5)]
     mirror = Mirror(CHAT, 600, main, qq := FakeQQ({"": (rows, "")}))
     assert not mirror.fetch_page() and mirror.send_next(mirror.main)  # the topic is made for the main bot's person
+    assert mirror.send_next(mirror.main)  # and the first message is refused
     if restart:
         mirror = Mirror(CHAT, 600, main, qq)
     mirror.main.uin = None

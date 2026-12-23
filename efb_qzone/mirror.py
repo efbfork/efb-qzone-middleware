@@ -47,6 +47,7 @@ FETCHES = 4  # saved files of one post fetched at the same time
 LATE = 3600  # seconds; a post sent later than this after it was posted starts with its time
 IDLE_DELAY = 30
 ERROR_DELAY = 60
+TOPIC_GAP = 10  # seconds between making a topic and its first message; a bot that sends sooner may be refused for good
 NEW_TOPIC = 600  # seconds; a topic is new for so long, and a post waits for so long until Telegram knows its new topic
 FEED_TIMEOUT = 90
 STOP_WAIT = 300  # seconds; EFB's stop waits at most this long for the calls to Telegram under way
@@ -402,7 +403,7 @@ class Mirror:
         While a bot is gone, the main bot sends for its posters, or they get another one if Telegram does not know their
         topic for the main bot; while it is not known whether it is gone, their posts wait. Nobody picks a post of a
         poster who has one under way with another bot: their posts go out one by one, in order. The posts of a poster
-        whose new topic Telegram does not know yet are left out until their next try.
+        whose topic was made less than TOPIC_GAP seconds ago, or which Telegram does not know yet, are left out.
 
         Nothing is sent before the first full read of the feed ends, nor while a later read is under way: a read
         stores the newest page first, and the older posts of its later pages must go out before those of the first.
@@ -411,6 +412,7 @@ class Mirror:
         with self.choosing, connection_scope(database):
             busy = {other.uin for other in self.bots if other is not bot}  # first: the query may see their posts unsent
             unknown = [uin for uin, (_, again) in list(self.unknown.items()) if again > time.monotonic()]
+            unknown += [uin for uin, made in list(self.made.items()) if made + TOPIC_GAP > time.monotonic()]
             waiting = list(  # one query, so that the read cannot store a page between the check and the pick
                 QzonePost.select(QzonePost.id, QzonePost.uin)
                 .where(QzonePost.message_id.is_null(), QzonePost.error.is_null(), fn.EXISTS(idle))
@@ -472,6 +474,8 @@ class Mirror:
         row = json.loads(post.raw)
         try:
             thread = self.topic(post.uin, row["userinfo"]["user"].get("nickname"), bot)
+            if thread is None:
+                return True
             build = partial(render, row, self.qq.qq_face_map(), post.dated)
             with bot.copies:
                 post.message_id = self.send_post(bot, post, thread, build)
@@ -546,17 +550,19 @@ class Mirror:
             post.save(only=[QzonePost.dated, QzonePost.error])
         return True
 
-    def topic(self, uin: int, nickname: str | None, bot: Bot) -> int:
-        """The poster's topic: created with a pinned first message on their first post, which ``bot`` sends. When they
-        rename, the topic and that message take the new name. The name is their QQ number if Telegram refuses the
-        nickname. All this is done by the main bot, which has the rights for it; but ``bot`` sends the first message if
-        Telegram does not know the new topic for the main bot."""
+    def topic(self, uin: int, nickname: str | None, bot: Bot) -> int | None:
+        """The poster's topic with its pinned first message, for a post that ``bot`` sends. None if they had no topic:
+        it is made now, and their posts wait TOPIC_GAP seconds. When they rename, the topic and that message take the
+        new name. The name is their QQ number if Telegram refuses the nickname. All this is done by the main bot, which
+        has the rights for it; but ``bot`` sends the first message if Telegram does not know the topic for the main bot.
+        """
         name = topic_name(nickname, uin)
         with connection_scope(database):
             author = QzoneAuthor.get_or_none(QzoneAuthor.uin == uin)
         if author is None:
-            author = self.create_topic(uin, name, bot)
-        elif name not in (author.name, author.refused):
+            self.create_topic(uin, name, bot)
+            return None
+        if name not in (author.name, author.refused):
             self.rename(author, name, bot)
         if author.intro_id is None:
             build = partial(render_intro, uin, author.name, self.chat_link(uin))
