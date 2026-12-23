@@ -51,6 +51,10 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
 - Telegram takes an uploaded picture only up to 10 MB, up to 10000 pixels in width and height together, and up to 20
   times as long as wide. A picture or GIF over one of these limits is uploaded as a document, which the message shows
   below its other pictures.
+- A saved GIF with more than one frame is sent as an animation, so that it moves in Telegram too. Telegram takes no GIF
+  under 10 KB as an animation in such a message, and at most 10 uploaded GIFs from a bot in 5 minutes, over all its
+  chats. So a smaller GIF, and any after the tenth in a message, is sent as a still picture. When Telegram refuses a
+  message, its GIFs are sent as still pictures from the next try on.
 - An uploaded video is sent with its length and the width and height of its cover, as far as the feed has them.
   Without them Telegram shows large videos as a square.
 - For each message the plugin copies the saved files, 4 at a time, to unnamed temporary files, which are gone when it is
@@ -63,8 +67,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   `error`, and the next post is sent. When a post fails in another way, for example because a large upload takes too
   long, it is tried again a minute later. The plugin first makes a small call to Telegram (the group shows the bot as
   typing). If that fails as well, there is an outage: the post waits for its end, however long it takes. If it works,
-  the try counts: after 3 of them the post is sent without its saved videos, then as text only, and if that fails too
-  it is left out.
+  the try counts: after 3 of them the post is sent without its saved videos and with its GIFs as still pictures, then as
+  text only, and if that fails too it is left out.
 - When EFB stops, the plugin starts no more calls to Telegram and waits for those under way, so that their results are
   saved before ETM shuts down and no message is sent again after the restart. That is a matter of seconds, or at
   most 5 minutes if Telegram or the server of saved files does not answer; the stop time limit of EFB's service

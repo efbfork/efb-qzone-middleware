@@ -282,6 +282,14 @@ def png(width: int, height: int) -> bytes:
     return file.getvalue()
 
 
+def gif(frames: int, width: int = 160) -> bytes:
+    """A GIF of noise; one frame of the usual width has about 20 KB."""
+    first, *others = [Image.effect_noise((width, 120), 90) for _ in range(frames)]
+    file = io.BytesIO()
+    first.save(file, "GIF", save_all=True, append_images=others)
+    return file.getvalue()
+
+
 def warnings(caplog, text: str) -> list[str]:
     return [record.getMessage() for record in caplog.records if record.levelname == "WARNING" and text in record.msg]
 
@@ -944,6 +952,76 @@ def test_saved_pictures_over_telegrams_limits_are_uploaded_as_documents_below_th
     assert one["html"].endswith(f"<p>一张</p>{documents(0)}")
     assert linked["html"].endswith(f"<tg-collage>{photos(*range(6))}</tg-collage>")
     assert {(item["media"]["type"], item["media"]["media"][:8]) for item in linked["media"]} == {("photo", "https://")}
+
+
+def test_a_saved_gif_that_moves_is_sent_as_an_animation_among_the_other_pictures(etm, server):
+    small, webp = gif(2, width=20), io.BytesIO()  # Telegram takes neither as an animation
+    Image.effect_noise((160, 120), 90).save(webp, "WEBP", save_all=True, append_images=[Image.new("L", (160, 120))])
+    post, files = row("g1", 10001, "昵称A", 1, "动图", 4), [png(30, 20), gif(3), small, webp.getvalue()]
+    for number, data in enumerate(files):
+        saved(server.folder, post, f"p{number}.jpg").write_bytes(data)
+    bot = FakeBot()
+    drain(Mirror(CHAT, 600, bot, FakeQQ({"": ([post], "")}), saved=server.saved))
+
+    _, _, _, rich, uploads = bot.sends[-1]
+    assert rich["html"].endswith(
+        '<tg-collage><img src="tg://photo?id=p0"/><video src="tg://video?id=p1"></video>'
+        '<img src="tg://photo?id=p2"/><img src="tg://photo?id=p3"/></tg-collage>'
+    )
+    assert [item["media"]["type"] for item in rich["media"]] == ["photo", "animation", "photo", "photo"]
+    assert [file.filename for file in uploads.values()] == ["p0.jpg", "p1.gif", "p2.jpg", "p3.jpg"]
+    assert [file.input_file_content for file in uploads.values()] == files
+
+
+def test_a_saved_gif_with_one_frame_is_sent_as_a_photo(etm, server):
+    post = row("g2", 10001, "昵称A", 1, "不动的图", 1)
+    saved(server.folder, post, "p0.jpg").write_bytes(gif(1))
+    bot = FakeBot()
+    drain(Mirror(CHAT, 600, bot, FakeQQ({"": ([post], "")}), saved=server.saved))
+
+    rich = bot.sends[-1][3]
+    assert rich["html"].endswith('<p>不动的图</p><img src="tg://photo?id=p0"/>')
+    assert rich["media"] == [{"id": "p0", "media": {"type": "photo", "media": "attach://p0"}}]
+
+
+@pytest.mark.parametrize(
+    ("second", "links", "failure", "calls"),
+    [
+        (picture(1), "qpic", BadRequest("Rich_message_video_invalid"), 1),
+        (clip(1), "photovideo", BadRequest("Rich_message_video_invalid"), 1),
+        (clip(1), "photovideo", TimedOut(), 3),
+    ],
+    ids=["refused", "refused, with a video", "timed out"],
+)
+def test_a_post_whose_moving_gif_telegram_does_not_take_is_sent_with_all_its_pictures_still(
+    etm, monkeypatch, server, second, links, failure, calls
+):
+    post = row("g3", 10001, "昵称A", 1, "动图", pic={"picdata": [picture(0), second, picture(2)]})
+    pictures = {"p0": gif(3), "p1": b"still", "p2": png(30, 20)}
+    for name, data in pictures.items():
+        saved(server.folder, post, f"{name}.jpg").write_bytes(data)
+    saved(server.folder, post, "p1.mp4").write_bytes(b"refused")
+    bot = FakeBot()
+    bot.refuse_urls = links
+    send, moving = bot.do_api_request, []
+
+    def request(endpoint, api_kwargs, **timeouts):
+        if any(item["media"]["type"] == "animation" for item in api_kwargs["rich_message"].get("media", [])):
+            moving.append(api_kwargs["rich_message"])
+            raise failure
+        return send(endpoint, api_kwargs, **timeouts)
+
+    bot.do_api_request = request
+    mirror = Mirror(CHAT, 600, bot, FakeQQ({"": ([post], "")}), saved=server.saved)
+    assert not mirror.fetch_page()
+    run_send_loop(mirror)
+
+    assert len(moving) == calls  # Telegram counts the GIFs of each call for its limit, refused or not
+    _, _, _, rich, uploads = bot.sends[-1]
+    assert {key: file.input_file_content for key, file in uploads.items()} == pictures
+    assert [item["media"] for item in rich["media"]] == [
+        {"type": "photo", "media": f"attach://{name}"} for name in pictures
+    ]
 
 
 def test_uploaded_videos_have_the_shape_and_length_the_feed_gives(etm, server):
