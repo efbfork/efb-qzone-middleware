@@ -1557,3 +1557,134 @@ def test_only_one_post_with_saved_videos_is_copied_and_sent_at_a_time(etm, monke
         for _, answer in held:
             answer.set()
         until(lambda: sorted(sent_by(main)) == [("p1", 1), ("p2", 2), ("p3", 3)])
+
+
+def forget_topic(bot: FakeBot, monkeypatch, call: str, numbers: set[int]) -> None:
+    """Telegram does not know the topic at the bot's calls of this kind with these numbers, counted from 1."""
+    answer, count = getattr(bot, call), itertools.count(1)
+
+    def refuse(*args, **kwargs):
+        if next(count) in numbers:
+            raise BadRequest("Bad Request: message thread not found")
+        return answer(*args, **kwargs)
+
+    monkeypatch.setattr(bot, call, refuse)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The plugin's clock, which only the waits in ``send_all`` move."""
+    clock = SimpleNamespace(now=0, monotonic=lambda: clock.now, time=lambda: 0)
+    monkeypatch.setattr(mirror_module, "time", clock)
+    return clock
+
+
+def send_all(mirror: Mirror, clock: SimpleNamespace, bot: Bot | None = None) -> None:
+    """Run the send loop of the bot, or of the main bot, until no post waits."""
+    waiting = QzonePost.select().where(QzonePost.message_id.is_null(), QzonePost.error.is_null())
+
+    def wait(delay):
+        clock.now += delay
+        assert clock.now < 5000, "a post waits for ever"
+        return not waiting.exists()
+
+    mirror.stopped = SimpleNamespace(wait=wait, is_set=lambda: False)
+    mirror.send_loop(bot or mirror.main)
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["no restart", "restart"])
+@pytest.mark.parametrize(
+    ("call", "number"),
+    [("do_api_request", 1), ("pin_chat_message", 1), ("do_api_request", 2)],
+    ids=["first message", "pin", "post"],
+)
+def test_a_post_waits_until_telegram_knows_its_new_topic(etm, monkeypatch, clock, caplog, call, number, restart):
+    bot = FakeBot()
+    forget_topic(bot, monkeypatch, call, {number})
+    person(12)
+    rows = [row("p1", 11, "昵称", 1, "说说", 1), *posts(12, 2), *posts(11, 3)]
+    mirror = Mirror(CHAT, 600, bot, qq := FakeQQ({"": (rows, "")}))
+    assert not mirror.fetch_page() and mirror.send_next(mirror.main)
+    if restart:
+        mirror = Mirror(CHAT, 600, bot, qq)
+    else:  # the other person's post goes on, and the next one in the topic waits too
+        assert mirror.send_next(mirror.main) and not mirror.send_next(mirror.main)
+        assert sent_by(bot) == [("p2", 1)]
+    send_all(mirror, clock)
+
+    assert clock.now == (0 if restart else mirror_module.ERROR_DELAY)
+    assert [cell for cell, _ in sent_by(bot)] == (["p1", "p2", "p3"] if restart else ["p2", "p1", "p3"])
+    author, post = QzoneAuthor.get_by_id(11), QzonePost.get(QzonePost.time == 1)
+    assert [entry[0] for entry in bot.log].count("topic") == 1 and len(bot.sends) == 4
+    assert ("pin", author.intro_id) in bot.log
+    media = {message_id: len(rich.get("media", [])) for _, _, message_id, rich, _ in bot.sends}
+    assert media[author.intro_id] == media[post.message_id] == 1  # with the avatar and the picture
+    assert warnings(caplog, "") == [
+        f"QQ Zone post {post.id} waits, as Telegram does not know its new topic {author.thread_id} yet; next try in 60 s"
+    ]
+
+
+def test_posts_are_left_out_if_telegram_does_not_know_their_new_topic_for_10_minutes(etm, monkeypatch, clock, caplog):
+    bot, unknown = FakeBot(), set(range(1, 99))
+    forget_topic(bot, monkeypatch, "do_api_request", unknown)
+    answer_downloads(monkeypatch, {})
+    mirror = Mirror(CHAT, 600, bot, qq := FakeQQ({"": (posts(11, 1, 2), "")}))
+    assert not mirror.fetch_page()
+    send_all(mirror, clock)
+
+    assert clock.now == 600 and not bot.sends  # the second post does not wait another 10 minutes
+    assert {post.error for post in QzonePost.select()} == {"Message thread not found"}
+    assert len(warnings(caplog, "waits")) == 10 and len(warnings(caplog, "cannot be sent")) == 2
+
+    unknown.clear()
+    qq.pages = {"": (posts(11, 3, 2), "")}
+    assert not mirror.fetch_page()
+    send_all(mirror, clock)
+    assert clock.now == 600 and len(bot.sends) == 2 and sent_by(bot) == [("p3", 1)]
+
+
+def test_another_bots_first_post_in_a_new_topic_waits_and_its_gifs_count_once(etm, monkeypatch, clock, server):
+    main = FakeBot()
+    (record,) = add_bots(main, 2)
+    person(12, 1)
+    person(13, 2)
+    animated = row("p2", 11, "昵称", 2, "动图", 3)
+    for number in range(3):
+        saved(server.folder, animated, f"p{number}.jpg").write_bytes(gif(2))
+    qq = FakeQQ({"": ([*posts(12, 0, 1), animated, *posts(13, 3)], "")})  # so the person of p2 gets the other bot
+    mirror = Mirror(CHAT, 600, main, qq, saved=server.saved)
+    drain(mirror)
+    forget_topic(record.bot, monkeypatch, "do_api_request", {1, 3})  # the second call is for the post of person 13
+    send_all(mirror, clock, mirror.bots[1])
+
+    assert clock.now == 2 * mirror_module.ERROR_DELAY
+    assert sent_by(main)[2:] == [("p3", 2), ("p2", 2)]
+    assert [main.senders[message_id] for _, _, message_id, *_ in main.sends] == [1, 1, 1, 2, 2]  # one first message
+    assert [item["media"]["type"] for item in main.sends[-1][3]["media"]] == ["animation"] * 3
+    assert len(mirror.bots[1].gifs) == 3
+
+
+def test_a_rename_waits_too_if_the_topic_is_new(etm, monkeypatch, clock):
+    bot = FakeBot()
+    forget_topic(bot, monkeypatch, "edit_forum_topic", {1, 3})
+    mirror = Mirror(CHAT, 600, bot, qq := FakeQQ({"": (posts(11, 1), "")}))
+    for now, name in ((0, "昵称"), (590, "新昵称"), (1000, "第三个")):
+        clock.now = now
+        qq.pages = {"": ([row(f"n{now}", 11, name, now + 1, "说说")], "")}
+        assert not mirror.fetch_page()
+        send_all(mirror, clock)
+        assert clock.now == (650 if now == 590 else now)
+    # 1000 seconds after the topic was made the answer is a refusal, after which the QQ number is tried
+    assert [name for kind, _, name in (entry[:3] for entry in bot.log if entry[0] == "rename")] == ["新昵称", "11"]
+    assert len(sent_by(bot)) == 3
+
+
+def test_a_post_is_left_out_at_once_if_telegram_does_not_know_its_older_topic(etm, monkeypatch, clock):
+    bot = FakeBot()
+    person(11)
+    mirror = Mirror(CHAT, 600, bot, FakeQQ({"": (posts(11, 1, 2, 3), "")}))
+    assert not mirror.fetch_page()
+    forget_topic(bot, monkeypatch, "do_api_request", {2})
+    send_all(mirror, clock)
+    assert clock.now == 0 and [cell for cell, _ in sent_by(bot)] == ["p1", "p3"]
+    assert QzonePost.get(QzonePost.time == 2).error == "Message thread not found"

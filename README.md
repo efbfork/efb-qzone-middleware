@@ -78,6 +78,11 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   well, there is an outage: the post waits for its end, however long it takes. If it works, the try counts: after 3 of
   them the post is sent without its saved videos and with its GIFs as still pictures, then as text only, and if that
   fails too it is left out.
+- Telegram may not know a topic yet some seconds after making it, and refuse a message there with `message thread not
+  found`. If the topic was made less than 10 minutes ago, or still has no first message or no post, the poster's posts
+  wait and are tried again a minute later, while those of the others go on. The log has a warning for each such try.
+  10 minutes after the first such answer the posts are left out, as for any other refusal. After a restart of EFB the 10
+  minutes start again.
 - When EFB stops, the plugin starts no more calls to Telegram and waits for those under way, so that their results are
   saved before ETM shuts down and no message is sent again after the restart. That is a matter of seconds, or at
   most 5 minutes if Telegram or the server of saved files does not answer; the stop time limit of EFB's service
