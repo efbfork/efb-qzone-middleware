@@ -17,7 +17,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
-from functools import partial
+from functools import cache, partial
 from http.client import HTTPResponse
 from io import BytesIO
 from pathlib import Path
@@ -219,6 +219,7 @@ class Mirror:
         pool = self.bot_manager.bot_pool
         self.bots = [self.main, *(Bot(each.bot_id, each.bot, each) for each in (pool.bots if pool else []))]
         self.choosing = threading.Lock()  # held while a bot picks its next post
+        self.has_gifs = cache(self.has_gifs)  # asked at every pick until the poster has a topic, and with it a bot
         self.videos = threading.RLock()  # held while a post with videos is copied and sent: /tmp may be in memory
         self.stopped = threading.Event()
         self.calling = threading.local()  # .bot_id: the bot that makes this thread's latest call to Telegram
@@ -386,9 +387,11 @@ class Mirror:
     def choose(self, bot: Bot) -> QzonePost | None:
         """The oldest post for this bot among the AHEAD oldest ones not yet sent; None when there is none.
 
-        A poster keeps their bot. One without a bot gets the one whose posters have the fewest posts. While a bot is
-        gone, the main bot sends for its posters; while it is not known whether it is gone, their posts wait. Nobody
-        picks a post of a poster who has one under way with another bot: their posts go out one by one, in order.
+        A poster keeps their bot. One without a bot gets the one whose posters have the fewest posts; for a poster with
+        GIFs, the two bots that ETM tries first for its own messages are left out if there are at least two others.
+        While a bot is gone, the main bot sends for its posters; while it is not known whether it is gone, their posts
+        wait. Nobody picks a post of a poster who has one under way with another bot: their posts go out one by one, in
+        order.
 
         Nothing is sent before the first full read of the feed ends, nor while a later read is under way: a read
         stores the newest page first, and the older posts of its later pages must go out before those of the first.
@@ -409,7 +412,12 @@ class Mirror:
                 if owner is None:
                     if None in usable.values():
                         continue
-                    owner = owners[post.uin] = self.least_used([bot_id for bot_id in usable if usable[bot_id]], owners)
+                    free = [bot_id for bot_id in usable if usable[bot_id]]
+                    # ETM tries the main bot first, then the others in the order of their IDs as text
+                    others = sorted((bot_id for bot_id in free if bot_id != self.main.id), key=str)[1:]
+                    if len(others) >= 2 and self.has_gifs(post.uin):
+                        free = others
+                    owner = owners[post.uin] = self.least_used(free, owners)
                     QzoneAuthor.update(bot_id=owner).where(QzoneAuthor.uin == post.uin).execute()
                 if usable.get(owner, False) is False:  # disabled, not in the group, or no longer in ETM's configuration
                     owner = self.main.id
@@ -417,6 +425,13 @@ class Mirror:
                     bot.uin = post.uin
                     return QzonePost.get_by_id(post.id)
         return None
+
+    @staticmethod
+    def has_gifs(uin: int) -> bool:
+        """Whether the feed marks a picture in one of the poster's stored posts as a GIF."""
+        marked = QzonePost.raw.contains('"type": 2')  # or 20 to 29; most posts have neither and need not be read
+        posts = QzonePost.select(QzonePost.raw).where(QzonePost.uin == uin, marked).tuples()
+        return any(item.gif for (raw,) in posts for item in render(json.loads(raw), {})[1])
 
     @staticmethod
     def least_used(bot_ids: list[int], owners: dict[int, int | None]) -> int:

@@ -1371,6 +1371,30 @@ def test_each_person_has_one_bot_also_after_a_restart_and_their_posts_stay_in_or
     assert sorted(sent_by(main)[-2:]) == [("p13", 1), ("p14", 2)]
 
 
+@pytest.mark.parametrize(
+    ("bot_ids", "owners"),
+    [((30, 200, 4), {11: 30, 12: 1, 13: 4, 14: 200}), ((30, 200), {11: 1, 12: 30, 13: 200, 14: 30})],
+    ids=["two other bots", "one other bot"],
+)
+def test_people_with_gifs_get_none_of_the_two_bots_that_etm_uses_most_if_there_are_two_others(etm, bot_ids, owners):
+    marked = {"picdata": [picture(0), picture(1) | {"type": 2}]}
+    rows = [
+        row("p1", 11, "昵称", 1, "说说"),
+        row("p2", 12, "昵称", 2, "说说", 2),
+        row("p3", 13, "昵称", 3, "转发", original={"cell_pic": marked}),
+        row("p4", 14, "昵称", 4, "说说", vote={"type": 2}),
+        row("p5", 11, "昵称", 5, "动图", pic=marked),
+    ]
+    main = FakeBot()
+    add_bots(main, *bot_ids)  # ETM's order is 200, 30, 4
+    mirror = Mirror(CHAT, 600, main, FakeQQ({"": (rows[::-1], "")}))
+    assert not mirror.fetch_page()
+    while any(mirror.send_next(bot) for bot in mirror.bots):
+        pass
+
+    assert dict(QzoneAuthor.select(QzoneAuthor.uin, QzoneAuthor.bot_id).tuples()) == owners
+
+
 @pytest.mark.parametrize("gone", ["disabled", "not a member", "forbidden"])
 def test_the_main_bot_sends_for_a_bot_that_is_gone_until_it_is_back(etm, monkeypatch, gone):
     main = FakeBot()

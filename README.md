@@ -16,11 +16,13 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   not provide the content and links to the original.
 - Posts go out through ETM's main bot and all its auxiliary bots that are enabled and in the group, side by side. Each
   bot starts its messages 4 seconds apart. Each poster keeps one bot, so that their posts stay in order: at their next
-  post they get the bot whose posters have the fewest posts. A bot sends its posters' oldest post among the 100 oldest
-  that wait, so the topics stay close to each other in time. When a bot is disabled or no longer in the group, the main
-  bot sends for its posters until it is back. While ETM is still asking Telegram whether a bot is in the group, the
-  posts of its posters wait. Topics, their first messages, pins and edits are left to the main bot. When Telegram
-  refuses a bot for sending too fast, the log says which one, by its Telegram ID, and how long the plugin waits.
+  post they get the bot whose posters have the fewest posts. ETM sends most of its GIFs with the main bot and the first
+  auxiliary bot in the order of their IDs as text. A poster with a picture that the feed marks as a GIF gets one of the
+  other bots, if there are at least two. A bot sends its posters' oldest post among the 100 oldest that wait, so the
+  topics stay close to each other in time. When a bot is disabled or no longer in the group, the main bot sends for its
+  posters until it is back. While ETM is still asking Telegram whether a bot is in the group, the posts of its posters
+  wait. Topics, their first messages, pins and edits are left to the main bot. When Telegram refuses a bot for sending
+  too fast, the log says which one, by its Telegram ID, and how long the plugin waits.
 - A post sent more than an hour after it was posted starts with its time in Beijing time (`YYYY-MM-DD HH:MM:SS`,
   monospace). Messages of the first full read's posts sent by a version without this line are edited to add it, one
   every 4 seconds while the main bot has no post to send, because none is left for it or because a read is under way.
