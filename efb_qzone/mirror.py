@@ -429,9 +429,9 @@ class Mirror:
     @staticmethod
     def has_gifs(uin: int) -> bool:
         """Whether the feed marks a picture in one of the poster's stored posts as a GIF."""
-        marked = QzonePost.raw.contains('"type": 2')  # or 20 to 29; most posts have neither and need not be read
-        posts = QzonePost.select(QzonePost.raw).where(QzonePost.uin == uin, marked).tuples()
-        return any(item.gif for (raw,) in posts for item in render(json.loads(raw), {})[1])
+        posts = QzonePost.select(QzonePost.raw).where(QzonePost.uin == uin).tuples()
+        # '"type": 2' is in every post with a marked GIF; most posts do not have it and need not be read
+        return any(item.gif for (raw,) in posts if '"type": 2' in raw for item in render(json.loads(raw), {})[1])
 
     @staticmethod
     def least_used(bot_ids: list[int], owners: dict[int, int | None]) -> int:
