@@ -52,6 +52,7 @@ STOP_WAIT = 300  # seconds; EFB's stop waits at most this long for the calls to 
 MAX_REFUSALS = 5  # refused or failed reads of one saved page in a row before it is given up
 MAX_TRIES = 3  # tries that fail while Telegram answers other calls; then a post goes without its saved videos
 MAX_DOWNLOAD = 50 * 1024 * 1024  # bytes; larger pictures or videos are not downloaded, as they are kept in memory
+MAX_PHOTO = 10 * 1024 * 1024  # bytes; Telegram takes a larger picture only as a document
 TOPIC_NAME_LIMIT = 128
 EXTENSIONS = {"photo": "jpg", "video": "mp4"}
 MIME_TYPES = {"photo": "image/", "video": "video/"}
@@ -83,10 +84,25 @@ def download(url: str) -> bytes | None:
         return None
 
 
+def document_type(file: bytes | BinaryIO) -> str | None:
+    """The type, e.g. "gif", of a picture that Telegram takes only as a document: one of more than 10 MB, of more than
+    10000 pixels in width and height together, or more than 20 times as long as wide. None for any other file."""
+    data = BytesIO(file) if isinstance(file, bytes) else file
+    size = data.seek(0, os.SEEK_END)
+    try:
+        image = Image.open(data)  # reads only its start
+    except Exception:  # noqa: BLE001 - not a picture: Telegram's answer to it decides
+        return None
+    finally:
+        data.seek(0)
+    short, long = sorted(image.size)
+    return image.format.lower() if size > MAX_PHOTO or short + long > 10000 or long > 20 * short else None
+
+
 def confirmed(item: Media) -> bytes:
     """The picture or video, if QQ still gives the one from the feed: the answer has its type, and a picture with a
     signed m.qpic.cn URL its exact size in the feed. The feed's sizes of other pictures are not exact."""
-    signed = "//m.qpic.cn/" in item.url and "dis_t=" in item.url
+    signed = item.kind == "photo" and "//m.qpic.cn/" in item.url and "dis_t=" in item.url
     try:
         data, mime = fetch(item.url)
         size = Image.open(BytesIO(data)).size if signed and all(item.size) else item.size
@@ -170,6 +186,7 @@ class Mirror:
         self.choosing = threading.Lock()  # held while a bot picks its next post
         self.videos = threading.RLock()  # held while a post with videos is copied and sent: /tmp may be in memory
         self.stopped = threading.Event()
+        self.calling = threading.local()  # .bot_id: the bot that makes this thread's latest call to Telegram
         self.refusals = 0
         self.tries = Counter()  # failed tries by post id, without those during an outage
 
@@ -319,6 +336,8 @@ class Mirror:
             except RetryAfter as error:
                 retry = error.retry_after
                 delay = retry.total_seconds() if isinstance(retry, datetime.timedelta) else float(retry)
+                name = self.calling.bot_id  # not always this bot: the main bot sends the first messages of topics
+                log.warning("Telegram refused QQ Zone bot %s for sending too fast; next try in %d s", name, delay)
             except Exception:  # no connection, topic not created: try the same post again later
                 log.warning("QQ Zone post could not be sent; trying again later", exc_info=True)
                 delay = ERROR_DELAY
@@ -404,7 +423,7 @@ class Mirror:
             log.warning("QQ Zone post %s: trying without its saved videos after %d failed tries", post.id, tries)
             return self.send_rich(bot, thread_id, partial(build, stills=media), post=post)
         log.warning("QQ Zone post %s is sent without media or custom emoji after %d failed tries", post.id, tries)
-        return self._send(bot, thread_id, build(dropped=media, plain=True)[0], [], {}, None)
+        return self._send(bot, thread_id, partial(build, dropped=media, plain=True), [], {}, None)
 
     def out_of_tries(self, bot: Bot, post_id: int) -> bool:
         """Count a try of the post that failed without a refusal; True after the one as text only. In an outage the
@@ -610,37 +629,38 @@ class Mirror:
         if whole:
             files |= {item.id: confirmed(item) for item in media if item.id not in files}
         try:
-            return self._send(bot, thread_id, html, media, files, edit)
+            return self._send(bot, thread_id, build, media, files, edit)
         except BadRequest as error:
             if edit and "not modified" in str(error):  # the same edit went through before, e.g. before a timeout
                 return edit
             if whole:
                 raise
             refused = error
+        shown = build
         if len(files) < len(media):
             files |= {item.id: data for item in media if item.id not in files and (data := download(item.url))}
             dropped = frozenset(item.id for item in media if item.id not in files)
             if dropped:
                 log.warning("QQ Zone %s is sent without %d of its %d media files", name, len(dropped), len(media))
-            html, _ = build(dropped=dropped)
+            shown = partial(build, dropped=dropped)
             try:
-                return self._send(bot, thread_id, html, [item for item in media if item.id in files], files, edit)
+                return self._send(bot, thread_id, shown, [item for item in media if item.id in files], files, edit)
             except BadRequest as error:
                 if edit and "not modified" in str(error):
                     return edit
                 refused = error
         downloaded = {key: file for key, file in files.items() if isinstance(file, bytes)}
-        if len(downloaded) < len(files):  # Telegram takes some files only by URL, e.g. a GIF of more than 10 MB
+        if len(downloaded) < len(files):  # a saved file may be at fault
             try:
-                return self._send(bot, thread_id, html, [item for item in media if item.id in files], downloaded, edit)
+                return self._send(bot, thread_id, shown, [item for item in media if item.id in files], downloaded, edit)
             except BadRequest as error:
                 refused = error
         if any(item.still for item in media):  # their files may be at fault, e.g. too large together
             log.warning("QQ Zone %s: its videos are sent as their still pictures after: %s", name, refused)
             stills = frozenset(item.id for item in media)
             return self.send_rich(bot, thread_id, partial(build, stills=stills), edit, post)
-        plain, _ = build(dropped=frozenset(item.id for item in media), plain=True)
-        if not media and plain == html:
+        plain = partial(build, dropped=frozenset(item.id for item in media), plain=True)
+        if not media and plain()[0] == html:
             raise refused
         log.warning("QQ Zone %s is sent without media or custom emoji after: %s", name, refused)
         return self._send(bot, thread_id, plain, [], {}, edit)
@@ -649,27 +669,35 @@ class Mirror:
         self,
         bot: Bot,
         thread_id: int | None,
-        html: str,
+        build,
         media: list[Media],
         files: dict[str, bytes | BinaryIO],
         edit: int | None,
     ) -> int:
         """One sendRichMessage call, or editMessageText for ``edit``. ETM queues no such call, so the bot makes it
-        directly, paced here. Media with a file in ``files`` are uploaded, the others go as URLs."""
+        directly, paced here. Media with a file in ``files`` are uploaded, the others go as URLs. Pictures uploaded as
+        documents are shown as such in the HTML from ``build``."""
         size = sum(len(file) if isinstance(file, bytes) else os.fstat(file.fileno()).st_size for file in files.values())
         if size > self.max_upload:  # Telegram's answer would look like a network error
             raise BadRequest("Files too large to upload")
-        rich: dict = {"html": html}
+        pictures = [item.id for item in media if item.kind == "photo" and item.id in files]
+        documents = {name: kind for name in pictures if (kind := document_type(files[name]))}
+        rich: dict = {"html": build(documents=frozenset(documents))[0]}
         uploads = {}
         if media:
             rich["media"] = []
             for item in media:
-                source = item.url
+                entry = {"type": item.kind, "media": item.url}
                 if file := files.get(item.id):  # uploaded as a part of the request named after the media
-                    name = f"{item.id}.{EXTENSIONS[item.kind]}"
+                    entry["media"] = f"attach://{item.id}"
+                    name = f"{item.id}.{documents.get(item.id) or EXTENSIONS[item.kind]}"
                     uploads[item.id] = InputFile(file, filename=name, read_file_handle=False)
-                    source = f"attach://{item.id}"
-                rich["media"].append({"id": item.id, "media": {"type": item.kind, "media": source}})
+                    if item.id in documents:
+                        entry["type"] = "document"
+                    elif item.kind == "video":  # Telegram shows a large one as a square if it is not told the shape
+                        details = zip(("width", "height", "duration"), (*item.size, item.duration))
+                        entry |= {key: value for key, value in details if value}
+                rich["media"].append({"id": item.id, "media": entry})
         where = {"message_id": edit} if edit else {"message_thread_id": thread_id}
         timeout = self.bot_manager.file_transfer_timeout(120, size)
         self.pace(bot)
@@ -692,3 +720,4 @@ class Mirror:
             if self.stopped.wait(max(0.0, bot.last_send + SEND_INTERVAL - time.monotonic())):
                 raise Stopped
             bot.last_send = time.monotonic()
+            self.calling.bot_id = bot.id

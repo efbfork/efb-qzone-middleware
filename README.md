@@ -19,7 +19,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   post they get the bot whose posters have the fewest posts. A bot sends its posters' oldest post among the 100 oldest
   that wait, so the topics stay close to each other in time. When a bot is disabled or no longer in the group, the main
   bot sends for its posters until it is back. While ETM is still asking Telegram whether a bot is in the group, the
-  posts of its posters wait. Topics, their first messages, pins and edits are left to the main bot.
+  posts of its posters wait. Topics, their first messages, pins and edits are left to the main bot. When Telegram
+  refuses a bot for sending too fast, the log says which one, by its Telegram ID, and how long the plugin waits.
 - A post sent more than an hour after it was posted starts with its time in Beijing time (`YYYY-MM-DD HH:MM:SS`,
   monospace). Messages of the first full read's posts sent by a version without this line are edited to add it, one
   every 4 seconds while the main bot has no post to send, because none is left for it or because a read is under way.
@@ -45,9 +46,13 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   a video. The place is `v0` for the post's own video, `p0`, `p1` and so on for its pictures in the feed's order, `c0`
   for the picture of a shared link, and `ov0`, `o0`, `o1` and so on for the same in the original it reposts. The plugin
   does not save files there itself.
-- If Telegram refuses the saved files, their links are tried once before the message is sent as text only: a GIF of more
-  than 10 MB, for example, is accepted only by its link. One message can upload 2000 MB if ETM sends through a local Bot
-  API server (its flag `local_tdlib_api`), else 50 MB.
+- If Telegram refuses the saved files, their links are tried once before the message is sent as text only. One message
+  can upload 2000 MB if ETM sends through a local Bot API server (its flag `local_tdlib_api`), else 50 MB.
+- Telegram takes an uploaded picture only up to 10 MB, up to 10000 pixels in width and height together, and up to 20
+  times as long as wide. A picture or GIF over one of these limits is uploaded as a document, which the message shows
+  below its other pictures.
+- An uploaded video is sent with its length and the width and height of its cover, as far as the feed has them.
+  Without them Telegram shows large videos as a square.
 - For each message the plugin copies the saved files, 4 at a time, to unnamed temporary files, which are gone when it is
   sent, and also when EFB stops or is killed. Where `/tmp` is in memory they take memory, so only one message with
   videos is copied and sent at a time, whichever bot sends it. What the plugin downloads from QQ it keeps in memory, up
