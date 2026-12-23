@@ -910,15 +910,14 @@ def test_saved_pictures_are_uploaded_or_sent_by_link_if_telegram_refuses_the_fil
 
 
 def test_saved_pictures_over_telegrams_limits_are_uploaded_as_documents_below_the_others(etm, monkeypatch, server):
-    gif, megabytes = io.BytesIO(), 1024 * 1024
-    Image.new("P", (30, 20)).save(gif, "GIF")
+    megabytes = 1024 * 1024
     files = [  # each picture over a limit is followed by one just within it
         png(1000, 9001),
         png(1000, 9000),
         png(2001, 100),
         png(2000, 100),
-        gif.getvalue().ljust(10 * megabytes + 1, b"\0"),
-        gif.getvalue().ljust(10 * megabytes, b"\0"),
+        gif(2).ljust(10 * megabytes + 1, b"\0"),  # a document although it moves
+        gif(1).ljust(10 * megabytes, b"\0"),
     ]
     rows = [row("l1", 10001, "昵称A", 1, "六张", 6), row("l2", 10001, "昵称A", 2, "一张", 1)]
     for post, saved_files in zip(rows, (files, files[:1])):
@@ -995,7 +994,7 @@ def test_a_saved_gif_with_one_frame_is_sent_as_a_photo(etm, server):
     ids=["refused", "refused, with a video", "timed out"],
 )
 def test_a_post_whose_moving_gif_telegram_does_not_take_is_sent_with_all_its_pictures_still(
-    etm, monkeypatch, server, second, links, failure, calls
+    etm, server, second, links, failure, calls
 ):
     post = row("g3", 10001, "昵称A", 1, "动图", pic={"picdata": [picture(0), second, picture(2)]})
     pictures = {"p0": gif(3), "p1": b"still", "p2": png(30, 20)}
