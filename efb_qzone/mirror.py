@@ -47,6 +47,7 @@ FETCHES = 4  # saved files of one post fetched at the same time
 LATE = 3600  # seconds; a post sent later than this after it was posted starts with its time
 IDLE_DELAY = 30
 ERROR_DELAY = 60
+NEW_TOPIC = 600  # seconds; a topic is new for so long, and a post waits for so long until Telegram knows its new topic
 FEED_TIMEOUT = 90
 STOP_WAIT = 300  # seconds; EFB's stop waits at most this long for the calls to Telegram under way
 MAX_REFUSALS = 5  # refused or failed reads of one saved page in a row before it is given up
@@ -69,6 +70,10 @@ class Stopped(Exception):
 
 class NoRoom(Exception):
     """The bot has sent too many GIFs for the post to go out now; the argument says how many seconds it must wait."""
+
+
+class UnknownTopic(Exception):
+    """Telegram does not know a new topic yet; the argument is the topic's thread ID."""
 
 
 class Unconfirmed(Exception):
@@ -225,6 +230,9 @@ class Mirror:
         self.calling = threading.local()  # .bot_id: the bot that makes this thread's latest call to Telegram
         self.refusals = 0
         self.tries = Counter()  # failed tries by post id, without those during an outage
+        self.made: dict[int, float] = {}  # when the topic of a poster was made, if it was since the start
+        # Posters whose new topic Telegram does not know: when it first said so, and when their posts are tried again
+        self.unknown: dict[int, tuple[float, float]] = {}
 
     @property
     def qq(self):
@@ -391,7 +399,7 @@ class Mirror:
         GIFs, the two bots that ETM tries first for its own messages are left out if there are at least two others.
         While a bot is gone, the main bot sends for its posters; while it is not known whether it is gone, their posts
         wait. Nobody picks a post of a poster who has one under way with another bot: their posts go out one by one, in
-        order.
+        order. The posts of a poster whose new topic Telegram does not know yet are left out until their next try.
 
         Nothing is sent before the first full read of the feed ends, nor while a later read is under way: a read
         stores the newest page first, and the older posts of its later pages must go out before those of the first.
@@ -399,9 +407,11 @@ class Mirror:
         idle = QzoneFetch.select().where(QzoneFetch.id == 1, QzoneFetch.backfilled, QzoneFetch.cursor.is_null())
         with self.choosing, connection_scope(database):
             busy = {other.uin for other in self.bots if other is not bot}  # first: the query may see their posts unsent
+            unknown = [uin for uin, (_, again) in list(self.unknown.items()) if again > time.monotonic()]
             waiting = list(  # one query, so that the read cannot store a page between the check and the pick
                 QzonePost.select(QzonePost.id, QzonePost.uin)
                 .where(QzonePost.message_id.is_null(), QzonePost.error.is_null(), fn.EXISTS(idle))
+                .where(QzonePost.uin.not_in(unknown))
                 .order_by(QzonePost.time, QzonePost.id.desc())  # a page lists newest first
                 .limit(AHEAD)
             )
@@ -454,6 +464,11 @@ class Mirror:
             build = partial(render, row, self.qq.qq_face_map(), post.dated)
             with bot.copies:
                 post.message_id = self.send_post(bot, post, thread, build)
+            self.unknown.pop(post.uin, None)
+        except UnknownTopic as error:
+            text = "QQ Zone post %s waits, as Telegram does not know its new topic %s yet; next try in %d s"
+            log.warning(text, post.id, error, ERROR_DELAY)
+            return True
         except NetworkError as error:  # BadRequest, Telegram's refusal, is one of them
             if not isinstance(error, BadRequest) and not self.out_of_tries(bot, post.id):
                 raise
@@ -531,6 +546,7 @@ class Mirror:
             author.intro_id = self.send_rich(self.main, author.thread_id, build)
             with connection_scope(database):
                 author.save()
+            self.unknown.pop(uin, None)
         if not author.pinned:  # a timeout or network error goes up: the post waits and the pin is tried again
             self.pace(self.main)
             try:
@@ -538,6 +554,7 @@ class Mirror:
                     chat_id=self.chat, message_id=author.intro_id, disable_notification=True
                 )
             except BadRequest as error:  # Telegram will not pin it: the posts go on without a pinned message
+                self.wait_if_new(author.thread_id, error)
                 log.warning("QQ Zone topic %s: its first message could not be pinned: %s", author.thread_id, error)
             author.pinned = True
             with connection_scope(database):
@@ -554,10 +571,32 @@ class Mirror:
                 raise
             log.warning("QQ Zone topic for %s could not have their nickname as its name: %s", uin, error)
             return self.create_topic(uin, str(uin), bot, refused=name)
+        self.made[uin] = time.monotonic()
         with connection_scope(database):
             return QzoneAuthor.create(
                 uin=uin, name=name, refused=refused, thread_id=topic.message_thread_id, bot_id=bot.id
             )
+
+    def wait_if_new(self, thread_id: int | None, error: BadRequest) -> None:
+        """Raise ``UnknownTopic`` if Telegram refused a call because it does not know the topic, and the topic is new:
+        still without its first message or a post, or made less than NEW_TOPIC seconds ago. Telegram may not know a
+        topic yet some seconds after it made it. NEW_TOPIC seconds after the first such refusal the waiting ends, for
+        all posts of the poster, until a message gets through."""
+        if "thread not found" not in str(error):
+            return
+        with connection_scope(database):
+            author = QzoneAuthor.get_or_none(QzoneAuthor.thread_id == thread_id)
+            if author is None:
+                return
+            sent = QzonePost.select().where(QzonePost.uin == author.uin, QzonePost.message_id.is_null(False)).exists()
+        now = time.monotonic()
+        new = author.intro_id is None or not sent or now - self.made.get(author.uin, -NEW_TOPIC) < NEW_TOPIC
+        if author.uin not in self.unknown and not new:
+            return
+        first = self.unknown.get(author.uin, (now, now))[0]
+        if now - first < NEW_TOPIC:
+            self.unknown[author.uin] = first, now + ERROR_DELAY
+            raise UnknownTopic(thread_id) from error
 
     def rename(self, author: QzoneAuthor, name: str, refused: str | None = None) -> None:
         """Rename the poster's topic, to their QQ number if Telegram refuses ``name``, and edit its first message to
@@ -566,6 +605,7 @@ class Mirror:
             self.pace(self.main)
             self.bot_manager.edit_forum_topic(chat_id=self.chat, message_thread_id=author.thread_id, name=name)
         except BadRequest as error:  # a timeout or network error goes up: the post waits and the rename is tried again
+            self.wait_if_new(author.thread_id, error)
             if "Topic_not_modified" not in str(error):
                 log.warning("QQ Zone topic %s could not be renamed: %s", author.thread_id, error)
                 if name != str(author.uin):
@@ -702,7 +742,7 @@ class Mirror:
             if whole:
                 raise
             refused = error
-        except RetryAfter:  # refused for sending too fast: Telegram has not taken these GIFs
+        except (RetryAfter, UnknownTopic):  # refused before Telegram has taken these GIFs
             gifs = []
             raise
         finally:
@@ -783,6 +823,9 @@ class Mirror:
                 read_timeout=timeout,
                 write_timeout=timeout,
             )
+        except BadRequest as error:
+            self.wait_if_new(thread_id, error)
+            raise
         except Forbidden:  # no longer in the group: ETM asks Telegram again 5 minutes after it was told so
             if bot.auxiliary:
                 bot.auxiliary.update_membership(self.chat, False)
