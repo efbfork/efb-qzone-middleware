@@ -13,6 +13,7 @@ import tempfile
 import threading
 import urllib.request
 from base64 import b64encode
+from collections import Counter
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from http.client import HTTPResponse
@@ -1021,6 +1022,46 @@ def test_a_post_whose_moving_gif_telegram_does_not_take_is_sent_with_all_its_pic
     assert {key: file.input_file_content for key, file in uploads.items()} == pictures
     assert [item["media"] for item in rich["media"]] == [
         {"type": "photo", "media": f"attach://{name}"} for name in pictures
+    ]
+
+
+def test_a_bot_sends_at_most_6_gifs_in_5_minutes_or_one_post_with_more(etm, monkeypatch, server):
+    clock, starts = [0.0], []
+
+    def wait(delay):
+        assert delay != mirror_module.ERROR_DELAY
+        clock[0] += delay
+        return delay == mirror_module.IDLE_DELAY
+
+    def request(endpoint, api_kwargs, **timeouts):
+        kinds = Counter(item["media"]["type"] for item in api_kwargs["rich_message"]["media"])
+        starts.append((clock[0], *kinds.items()))
+        clock[0] += 10
+        if kinds["animation"] == 2:
+            raise BadRequest("Rich_message_video_invalid")
+        return send(endpoint, api_kwargs, **timeouts)
+
+    rows = [row(f"g{number}", 10001, "昵称", number, "动图", number) for number in (4, 2, 1, 7, 3)]
+    for order, post in enumerate(rows, 1):
+        post["comm"]["time"] = order
+        for number in range(len(post["pic"]["picdata"])):
+            saved(server.folder, post, f"p{number}.jpg").write_bytes(gif(2 if order < 5 else 1))
+    person(10001, 1)
+    bot = FakeBot()
+    send, bot.do_api_request = bot.do_api_request, request
+    mirror = Mirror(CHAT, 600, bot, FakeQQ({"": (rows[::-1], "")}), saved=server.saved)
+    assert not mirror.fetch_page()
+    monkeypatch.setattr(mirror_module, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: 0))
+    mirror.stopped = SimpleNamespace(wait=wait, is_set=lambda: False)
+    mirror.send_loop(mirror.main)
+
+    assert starts == [
+        (0, ("animation", 4)),
+        (10, ("animation", 2)),  # refused, but Telegram counts these GIFs too
+        (20, ("photo", 2)),
+        (310, ("animation", 1)),  # 5 minutes after the end of the call with 4
+        (620, ("animation", 7)),  # 5 minutes after the last GIF
+        (630, ("photo", 3)),
     ]
 
 

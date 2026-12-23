@@ -55,6 +55,8 @@ MAX_DOWNLOAD = 50 * 1024 * 1024  # bytes; larger pictures or videos are not down
 MAX_PHOTO = 10 * 1024 * 1024  # bytes; Telegram takes a larger picture only as a document
 MIN_GIF = 10 * 1024  # bytes; Telegram refuses a message that shows a smaller GIF as an animation
 MAX_GIFS = 10  # animations in one message; Telegram takes no more uploaded GIFs from a bot in 5 minutes
+GIF_WINDOW = 300  # seconds; these 5 minutes
+GIF_SHARE = 6  # GIFs a bot sends in them, to leave some to ETM; a post with more goes when there were none before it
 TOPIC_NAME_LIMIT = 128
 EXTENSIONS = {"photo": "jpg", "video": "mp4", "animation": "gif"}
 MIME_TYPES = {"photo": "image/", "video": "video/"}
@@ -62,6 +64,10 @@ MIME_TYPES = {"photo": "image/", "video": "video/"}
 
 class Stopped(Exception):
     """EFB is stopping, so no more calls to Telegram may start."""
+
+
+class NoRoom(Exception):
+    """The bot has sent too many GIFs for the post to go out now; the argument says how many seconds it must wait."""
 
 
 class Unconfirmed(Exception):
@@ -182,6 +188,7 @@ class Bot:
         self.copies = ExitStack()  # the open copies of saved files, closed after each send
         self.pacing = threading.Lock()  # the other bots' threads call the main bot too, for topics
         self.last_send = 0.0
+        self.gifs: list[float] = []  # when the calls with its latest GIFs ended, one entry for each GIF
 
     def usable(self, chat: int) -> bool | None:
         """Whether the bot can send in the group; None while ETM is still asking Telegram."""
@@ -348,6 +355,8 @@ class Mirror:
                     delay = 0 if self.send_next(bot) or (bot is self.main and self.date_next()) else IDLE_DELAY
             except Stopped:
                 return
+            except NoRoom as error:
+                delay = error.args[0]
             except RetryAfter as error:
                 retry = error.retry_after
                 delay = retry.total_seconds() if isinstance(retry, datetime.timedelta) else float(retry)
@@ -626,6 +635,7 @@ class Mirror:
         refuses, it gets the URLs of the saved files too, and then the message goes without media or custom emoji.
         GIFs move only in the first of these calls, and only with ``moving``: Telegram counts the GIFs of a refused call
         too, so a second call with them could end in a wait, after which the message would start over, again and again.
+        ``NoRoom`` is raised before it if the bot has sent too many GIFs shortly before.
         With ``whole``, nothing is left out, and Telegram gets no URLs but the files confirmed here: ``Unconfirmed`` or
         Telegram's refusal is raised instead.
         """
@@ -648,6 +658,11 @@ class Mirror:
             files |= {item.id: confirmed(item) for item in media if item.id not in files}
         gifs = [item for item in media if moving and item.id in files and moves(files[item.id])][:MAX_GIFS]
         first = [replace(item, kind="animation") if item in gifs else item for item in media]
+        if gifs:
+            now, others = time.monotonic(), max(0, GIF_SHARE - len(gifs))
+            bot.gifs = [at for at in bot.gifs if at > now - GIF_WINDOW]
+            if len(bot.gifs) > others:
+                raise NoRoom(bot.gifs[-others - 1] + GIF_WINDOW - now)
         try:
             return self._send(bot, thread_id, build, first, files, edit)
         except BadRequest as error:
@@ -656,6 +671,8 @@ class Mirror:
             if whole:
                 raise
             refused = error
+        finally:
+            bot.gifs.extend([time.monotonic()] * len(gifs))
         shown = build
         if gifs or len(files) < len(media):
             files |= {item.id: data for item in media if item.id not in files and (data := download(item.url))}

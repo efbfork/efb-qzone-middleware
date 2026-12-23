@@ -55,6 +55,9 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   under 10 KB as an animation in such a message, and at most 10 uploaded GIFs from a bot in 5 minutes, over all its
   chats. So a smaller GIF, and any after the tenth in a message, is sent as a still picture. When Telegram refuses a
   message, its GIFs are sent as still pictures from the next try on.
+- To leave some of these GIFs to ETM's own messages, a bot sends a post with moving GIFs only if they and those it sent
+  for the plugin in the last 5 minutes are at most 6. A post with more than 6 goes out when the bot sent none in that
+  time. While a post waits for this, the other posts of the same bot wait too, and the other bots go on.
 - An uploaded video is sent with its length and the width and height of its cover, as far as the feed has them.
   Without them Telegram shows large videos as a square.
 - For each message the plugin copies the saved files, 4 at a time, to unnamed temporary files, which are gone when it is
