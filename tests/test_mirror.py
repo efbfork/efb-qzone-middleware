@@ -1443,6 +1443,19 @@ def queue_posts(mirror: Mirror, monkeypatch, number: int) -> None:
     mirror.bot_manager.kill()
 
 
+def go_on_after_a_look(mirror: Mirror) -> None:
+    """ETM goes on right after the plugin's first look into its queue, and is done with all rows before the next one."""
+    look = mirror.queued
+
+    def queued():
+        found = look()
+        Manager.paused = False
+        until(lambda: not look())
+        return found
+
+    mirror.queued = queued
+
+
 def test_etm_has_a_post_under_its_key_in_its_queue_and_then_in_its_message_log(etm, monkeypatch):
     main = FakeBot()
     add_bots(main, 2)
@@ -1480,17 +1493,9 @@ def test_a_post_that_etm_has_is_not_sent_again_after_a_kill(etm, monkeypatch, ki
     if marked:  # by another program
         QzonePost.update(error="released, but paused").execute()
     mirror = start(etm, bot, qq)
-    look = mirror.queued
-
-    def queued():
-        found = look()
-        Manager.paused = False  # ETM sends the post right after the first look into its queue
-        until(lambda: not look())
-        return found
-
-    mirror.queued = queued
+    go_on_after_a_look(mirror)
     assert mirror.send_next(mirror.main) is not marked
-    queued()
+    mirror.queued()
     found = QzonePost.get()
     assert len(bot.sends) == 1
     if marked:
@@ -1530,8 +1535,8 @@ def test_a_post_that_etm_drops_after_a_restart_is_handed_over_again(etm, monkeyp
     queue_posts(mirror, monkeypatch, 1)
     record.update_membership(CHAT, False)  # the bot leaves the group
     mirror = start(etm, main, qq)
-    Manager.paused = False
-    run_send_loop(mirror)
+    go_on_after_a_look(mirror)
+    assert mirror.send_next(mirror.main)
     assert sent_by(main) == [("p1", 1)] and len(main.sends) == 1
 
 
