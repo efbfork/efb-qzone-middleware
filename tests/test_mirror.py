@@ -14,8 +14,8 @@ import tempfile
 import threading
 import urllib.request
 from base64 import b64encode
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from functools import wraps
 from http.client import HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,7 +32,17 @@ from efb_telegram_master.bot_pool import BotPool
 from efb_telegram_master.custom_emoji import CustomEmojiConfig, CustomEmojiStore
 from efb_telegram_master.db import ChatAssoc, DatabaseManager, MsgLog, SlaveChatInfo, TopicAssoc, database
 from efb_telegram_master.live_aggregate import LiveTextAggregation
-from efb_telegram_master.outbound import OutboundQueue, OutboundQueueScheduler
+from efb_telegram_master.outbound import (
+    DeliveryUncertainError,
+    InvalidQueuedPayloadError,
+    MissingQueuedExternalMediaError,
+    OutboundQueue,
+    OutboundQueueScheduler,
+    QueuePersistenceError,
+    QueueRequest,
+    RequiredSenderUnavailableError,
+    SchedulerStoppedError,
+)
 from efb_telegram_master.transfer_timeout import transfer_timeout
 from efb_telegram_master.utils import ExperimentalFlagsManager
 from ehforwarderbot import __main__ as efb
@@ -40,7 +50,7 @@ from ehforwarderbot import coordinator, utils
 from ehforwarderbot.channel import MasterChannel
 from httpx import ConnectError, ReadTimeout
 from PIL import Image
-from telegram import ForumTopic, InputFile
+from telegram import Chat, ForumTopic, InputFile, Message, User
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TimedOut
 
 from efb_qzone import QzoneMirrorMiddleware
@@ -128,7 +138,7 @@ class FakeQQ:
 
 class FakeBot:
     """A bot as Telegram answers it: topics, pins, and rich messages, sent or edited. In ``log`` a file has the name
-    that the plugin gave it, in place of the number that ETM gives it."""
+    that the plugin gave it, in place of the number that ETM gives it. A file that starts with "refused" is refused."""
 
     def __init__(self):
         self.me = SimpleNamespace(id=1)
@@ -138,7 +148,6 @@ class FakeBot:
         self.ids = itertools.count(1000)
         self.log: list[tuple] = []
         self.crash_at: int | None = None
-        self.refuse_gifs = False  # refuses animations; it always refuses a file that starts with "refused"
         self.refuse_names: set[str] = set()
         self.pin_errors: list[Exception] = []
 
@@ -173,6 +182,9 @@ class FakeBot:
 
     edit_message_text = send_message
 
+    def send_sticker(self, chat_id, sticker):
+        return Message(next(self.ids), datetime.datetime.now(), Chat(chat_id, "supergroup"))
+
     def do_api_request(self, endpoint, api_kwargs, read_timeout, write_timeout):
         assert endpoint in ("sendRichMessage", "editMessageText") and api_kwargs["chat_id"] == CHAT
         html, media, files, blocks = api_kwargs["rich_message"]["html"], [], {}, []
@@ -186,8 +198,6 @@ class FakeBot:
                         upload.input_file_content = upload.input_file_content.read()
                     if upload.input_file_content.startswith(b"refused"):
                         raise BadRequest("Photo_invalid_dimensions")
-            if self.refuse_gifs and entry["media"]["type"] == "animation":
-                raise BadRequest("Rich_message_video_invalid")
             html = html.replace(f'id={entry["id"]}"', f'id={name}"')
             shape = {key: value for key, value in entry["media"].items() if key != "disable_content_type_detection"}
             media.append({"id": name, "media": shape | {"media": f"attach://{name}" if name in files else name}})
@@ -195,6 +205,8 @@ class FakeBot:
             blocks.append({"type": shape["type"], shape["type"]: [file] if shape["type"] == "photo" else file})
         if "id=none" in html:  # ETM looks for the file that was refused
             raise BadRequest("Bad Request: RICH_MESSAGE_PHOTO_INVALID")
+        if not html:
+            raise BadRequest("Rich_message_content_required")
         self.timeouts = (read_timeout, write_timeout)
         rich = {"html": html} | ({"media": media} if media else {})
         answer = {"date": 0, "chat": {"id": CHAT, "type": "supergroup"}, "rich_message": {"blocks": blocks}}
@@ -225,6 +237,7 @@ class Manager(TelegramBotManager):
 
     SHUTDOWN_DRAIN_TIMEOUT = 0.2
     TRANSPORT_RETRY_SECONDS = UNCONFIRMED_SEND_COOLDOWN_SECONDS = 0.01
+    paused = False  # whether all rows wait
 
     def __init__(self, bot: FakeBot, db: DatabaseManager, path: Path):
         self._bot, self.me, self._local_mode = bot, bot.me, bot.local
@@ -240,7 +253,9 @@ class Manager(TelegramBotManager):
         self._bot_chat_state_lock, self._queued_db_log_context_lock = threading.Lock(), threading.Lock()
         self.bot_pool = BotPool(bot.records, self) if bot.records else None
         self._outbound_queue = OutboundQueue(path)
-        self._outbound_scheduler = OutboundQueueScheduler(self._outbound_queue, self, ThreadPoolExecutor(4), 4)
+        self._outbound_scheduler = OutboundQueueScheduler(
+            self._outbound_queue, self, ThreadPoolExecutor(workers := self.DEFAULT_SEND_WORKER_COUNT), workers
+        )
         self.live_aggregation = LiveTextAggregation(self)
         self.step, self.ended = threading.Lock(), False
         threading.Thread(target=self.work, daemon=True).start()
@@ -252,7 +267,8 @@ class Manager(TelegramBotManager):
                 if self.ended:
                     return
                 self._outbound_scheduler.harvest_completed()
-                self._outbound_scheduler.dispatch_once()
+                if not self.paused:
+                    self._outbound_scheduler.dispatch_once()
             self._outbound_scheduler.wake_event.wait(0.01)
 
     def stop(self) -> None:
@@ -916,27 +932,30 @@ def test_saved_videos_are_sent_and_put_into_messages_sent_without_them(etm, monk
     )
 
 
-def test_pictures_that_telegram_refuses_are_left_out_with_a_note(etm, monkeypatch, server, caplog):
+def test_pictures_that_telegram_refuses_are_left_out(etm, monkeypatch, server, caplog):
+    now = int(datetime.datetime.now().timestamp())
     original = {"cell_userinfo": {"user": {"uin": 10002, "nickname": "原作者"}}, "cell_pic": {"picdata": [picture(0)]}}
     rows = [
         row("i1", 10001, "昵称A", 1, "一张已保存", 2),
         row("i2", 10001, "昵称A", 2, cell_left_thumb={"title": "标题", "picdata": picture(0)}, original=original),
         row("i3", 10001, "昵称A", 3, "一张被拒，一张没有", 3),
+        row("i4", 10001, "昵称A", now, pictures=1),  # nothing is left of it, not even its time
     ]
     answer_downloads(monkeypatch, {picture(1)["photourl"]["1"]["url"]: ("image/jpeg", b"linked", 6)})
     for post, name, data in ((0, "p0", b"1"), (1, "c0", b"2"), (1, "o0", b"3"), (2, "p0", b"refused"), (2, "p1", b"4")):
         saved(server.folder, rows[post], f"{name}.jpg").write_bytes(data)
+    saved(server.folder, rows[3], "p0.jpg").write_bytes(b"refused")
     bot = FakeBot()
     drain(start(etm, bot, FakeQQ({"": (rows[::-1], "")}), saved=server.saved))
 
     uploads = [{name: file.input_file_content for name, file in files.items()} for *_, files in bot.sends[1:]]
-    assert uploads == [{"p0": b"1", "p1": b"linked"}, {"c0": b"2", "o0": b"3"}, {"p1": b"4"}]
-    kind, message, rich, files = bot.log[-1]
-    assert (kind, message, files) == ("edit", bot.sends[-1][2], {})  # the picture is not uploaded again
-    assert rich["html"].endswith('没有</p><img src="tg://photo?id=p1"/><p><i>[2 个图片或视频无法加载]</i></p>')
-    last = QzonePost.get(QzonePost.time == 3)
-    assert last.message_id == message and last.error is None
-    assert warnings(caplog, "is sent")[1:] == [f"QQ Zone post {last.id} is sent without 2 of its 3 media files"]
+    assert uploads == [{"p0": b"1", "p1": b"linked"}, {"c0": b"2", "o0": b"3"}, {"p1": b"4"}, {}]
+    assert bot.sends[-1][3] == {"html": "<p><i>[1 个图片或视频无法加载]</i></p>"}
+    third, last = (QzonePost.get(QzonePost.time == time) for time in (3, now))
+    assert last.message_id == bot.sends[-1][2] and third.message_id and third.error is last.error is None
+    lines = warnings(caplog, "is sent")[1:]
+    assert lines[0] == f"QQ Zone post {third.id} is sent without 2 of its 3 media files" and len(lines) == 2
+    assert lines[1].startswith(f"QQ Zone post {last.id} is sent without media or custom emoji after: ")
     assert not list(etm.manager._outbound_queue.media_dir.iterdir())
 
 
@@ -1002,46 +1021,6 @@ def test_a_saved_gif_with_one_frame_is_sent_as_a_photo(etm, server):
     rich = bot.sends[-1][3]
     assert rich["html"].endswith('<p>不动的图</p><img src="tg://photo?id=p0"/>')
     assert rich["media"] == [{"id": "p0", "media": {"type": "photo", "media": "attach://p0"}}]
-
-
-@pytest.mark.parametrize("edit", ["made", "refused", "held"])
-def test_a_gif_and_a_video_that_telegram_refuses_become_still_pictures_by_an_edit(etm, server, caplog, edit):
-    post = row("g3", 10001, "昵称A", 1, "动图", pic={"picdata": [picture(0), clip(1), picture(2)]})
-    pictures = {"p0": gif(3), "p1": b"still", "p2": png(30, 20)}
-    for name, data in pictures.items():
-        saved(server.folder, post, f"{name}.jpg").write_bytes(data)
-    saved(server.folder, post, "p1.mp4").write_bytes(b"refused")
-    bot, before = FakeBot(), []
-    bot.refuse_gifs, request = True, bot.do_api_request
-
-    def answer(endpoint, *args, **kwargs):
-        if endpoint == "editMessageText":
-            before.append(QzonePost.get(QzonePost.time == 1).message_id)
-            if edit == "refused":
-                raise BadRequest("Message can't be edited")
-            if edit == "held":
-                raise TimedOut from ReadTimeout("")
-        return request(endpoint, *args, **kwargs)
-
-    bot.do_api_request = answer
-    mirror = start(etm, bot, FakeQQ({"": ([B3, post], "")}), saved=server.saved)
-    assert not mirror.fetch_page()
-    run_send_loop(mirror)
-
-    found, message = QzonePost.get(QzonePost.time == 1), bot.sends[1][2]
-    assert list(bot.sends[1][4]) == ["p2"] and set(before) == {message}  # saved before the edit
-    assert (found.message_id, found.error, found.dated) == (message, None, True) and len(bot.sends) == 4
-    edits = [entry[1:] for entry in bot.log if entry[0] == "edit"]
-    if edit == "made":
-        ((edited, rich, files),) = edits
-        assert edited == message and rich["html"].count("<img") == 3
-        assert {name: file.input_file_content for name, file in files.items()} == {"p0": pictures["p0"], "p1": b"still"}
-        line = ": Telegram refused 2 files, now each a still picture"
-    else:
-        reason = "Message can't be edited" if edit == "refused" else "ETM holds it in its queue as row 5"
-        line = f" is sent without 2 of its 3 media files; it could not be edited: {reason}"
-        assert not edits
-    assert warnings(caplog, "QQ Zone") == [f"QQ Zone post {found.id}{line}"]
 
 
 def test_uploaded_videos_have_the_shape_and_length_the_feed_gives(etm, server):
@@ -1447,6 +1426,279 @@ def test_two_messages_are_in_etms_queue_at_once_and_a_post_marked_while_it_waits
     assert len(main.sends) == 2 and mirror.waiting() == 0
     found = {post.time: (post.message_id is None, post.error) for post in QzonePost.select()}
     assert found == {n: (True, "released, but paused") if n == waiting else (False, None) for n in (1, 2, 3)}
+
+
+def queue_posts(mirror: Mirror, monkeypatch, number: int) -> None:
+    """The bots hand over ``number`` posts, and EFB is killed before ETM sends them."""
+    monkeypatch.setattr(Manager, "paused", True)
+
+    def send(bot):
+        with suppress(BaseException):  # it ends with the process
+            mirror.send_next(bot)
+
+    for bot in mirror.bots:
+        threading.Thread(target=send, args=(bot,), daemon=True).start()
+    until(lambda: mirror.waiting() == number)
+    mirror.stopped.set()
+    mirror.bot_manager.kill()
+
+
+def test_etm_has_a_post_under_its_key_in_its_queue_and_then_in_its_message_log(etm, monkeypatch):
+    main = FakeBot()
+    add_bots(main, 2)
+    person(11, 2)
+    mirror = start(etm, main, FakeQQ({"": (posts(11, 1), "")}))
+    assert not mirror.fetch_page()
+    key, queue = QzonePost.get().key, etm.manager._outbound_queue
+    monkeypatch.setattr(Manager, "paused", True)
+    with sending(mirror, monkeypatch):
+        until(mirror.queued)
+        columns = "priority, operation, slave_id, required_sender_bot_id"
+        with queue._lock:
+            (found,) = queue.connection.execute(f"SELECT {columns} FROM outbound_queue").fetchall()
+        assert found == (-1, "send_message", "qzone.mirror 11", "2") and mirror.queued()[0][2] == key
+        Manager.paused = False
+        until(lambda: sent_by(main) == [("p1", 2)])
+    (log,) = MsgLog.select().where(MsgLog.slave_origin_uid == "qzone.mirror 11")
+    assert (log.slave_message_id, log.master_msg_id) == (key, f"{CHAT}.{main.sends[0][2]}")
+    assert log.sender_bot_id == "2" and main.sends[0][3].keys() == {"html"}  # a rich message without files
+
+
+@pytest.mark.parametrize("marked", [False, True], ids=["not marked", "marked"])
+@pytest.mark.parametrize("killed", ["before the call", "after the answer"])
+def test_a_post_that_etm_has_is_not_sent_again_after_a_kill(etm, monkeypatch, killed, marked):
+    bot, qq = FakeBot(), FakeQQ({"": (posts(11, 1), "")})
+    person(11, 1)
+    mirror = start(etm, bot, qq)
+    assert not mirror.fetch_page()
+    if killed == "before the call":
+        queue_posts(mirror, monkeypatch, 1)
+    else:
+        with monkeypatch.context() as patch, pytest.raises(Crash):  # ETM has recorded the message, the plugin has not
+            patch.setattr(QzonePost, "save", Mock(side_effect=Crash))
+            mirror.send_next(mirror.main)
+    if marked:  # by another program
+        QzonePost.update(error="released, but paused").execute()
+    mirror = start(etm, bot, qq)
+    look = mirror.queued
+
+    def queued():
+        found = look()
+        Manager.paused = False  # ETM sends the post right after the first look into its queue
+        until(lambda: not look())
+        return found
+
+    mirror.queued = queued
+    assert mirror.send_next(mirror.main) is not marked
+    queued()
+    found = QzonePost.get()
+    assert len(bot.sends) == 1
+    if marked:
+        assert (found.message_id, found.error) == (None, "released, but paused")
+    else:
+        assert (found.message_id, found.error, found.dated) == (bot.sends[0][2], None, True)
+
+
+def test_posts_from_before_a_restart_take_the_two_places_while_the_feed_is_read(etm, monkeypatch):
+    main = FakeBot()
+    add_bots(main, 2, 3)
+    for number in (1, 2, 3):
+        person(10 + number, number)
+    qq = FakeQQ({"": ([post for number in (1, 2, 3) for post in posts(10 + number, number)], "")})
+    mirror = start(etm, main, qq)
+    assert not mirror.fetch_page()
+    queue_posts(mirror, monkeypatch, 2)
+    monkeypatch.setattr(mirror_module, "START_DELAY", 0)
+    monkeypatch.setattr(mirror_module, "IDLE_DELAY", 0.01)
+    mirror = start(etm, main, qq)
+    threading.Thread(target=mirror.run, daemon=True).start()
+    until(lambda: len(qq.calls) == 2 and all(bot.uin for bot in mirror.bots))
+    sleep(0.3)  # time for the third post
+    assert mirror.waiting() == 2
+    Manager.paused = False
+    until(lambda: len(sent_by(main)) == 3)
+    mirror.stop()
+    assert len(main.sends) == 3
+
+
+def test_a_post_that_etm_drops_after_a_restart_is_handed_over_again(etm, monkeypatch):
+    main, qq = FakeBot(), FakeQQ({"": (posts(11, 1), "")})
+    (record,) = add_bots(main, 2)
+    person(11, 2)
+    mirror = start(etm, main, qq)
+    assert not mirror.fetch_page()
+    queue_posts(mirror, monkeypatch, 1)
+    record.update_membership(CHAT, False)  # the bot leaves the group
+    mirror = start(etm, main, qq)
+    Manager.paused = False
+    run_send_loop(mirror)
+    assert sent_by(main) == [("p1", 1)] and len(main.sends) == 1
+
+
+@pytest.mark.parametrize("trouble", ["held", "refused"])
+def test_a_persons_posts_go_on_in_order_after_one_that_is_held_or_refused(etm, caplog, trouble):
+    bot, tries = FakeBot(), []
+    qq = FakeQQ({"": ([row(f"p{n}", 11, "昵称", n, f"第 {n} 条", 1) for n in (1, 2, 3)], "")})
+    person(11, 1)
+    send = bot.do_api_request
+
+    def request(endpoint, api_kwargs, **timeouts):
+        tries.append(int(api_kwargs["rich_message"]["html"].split("第 ")[1][0]))
+        if tries[-1] == 2:
+            if trouble == "refused":
+                raise BadRequest("Refused")
+            raise TimedOut from ReadTimeout("")
+        return send(endpoint, api_kwargs, **timeouts)
+
+    bot.do_api_request = request
+    drain(mirror := start(etm, bot, qq))
+    held = [number for number, *_, held in mirror.queued() if held]
+    error = f"ETM holds it in its queue as row {held[0]}" if trouble == "held" else "Refused"
+    second = QzonePost.get(QzonePost.time == 2)
+    assert (second.message_id, second.error) == (None, error) and len(sent_by(bot)) == 2
+    assert [number for number, _ in itertools.groupby(tries)] == [1, 2, 3]
+    if trouble == "refused":
+        assert not mirror.queued() and not list(etm.manager._outbound_queue.media_dir.iterdir())  # nor its picture
+        return
+
+    line = f"QQ Zone post {second.id} cannot be sent, going on without it: {error}"
+    assert warnings(caplog, "cannot be sent") == [line]
+    clear = QzonePost.update(error=None).where(QzonePost.time == 2)
+    clear.execute()  # by hand, before the row is settled
+    drain(mirror := start(etm, bot, qq))
+    assert QzonePost.get(QzonePost.time == 2).error == error and tries.count(2) == 2
+    message = Message(77, datetime.datetime.now(), Chat(CHAT, "supergroup"), User(1, "bot", True))
+    etm.manager.confirm_queued_delivery(held[0], message)  # /confirm_send, in reply to the message
+    clear.execute()
+    drain(mirror)
+    second = QzonePost.get(QzonePost.time == 2)
+    assert (second.message_id, second.error) == (77, None) and tries.count(2) == 2 and not mirror.queued()
+
+
+@pytest.mark.parametrize("held", ["first message", "rename"])
+def test_a_persons_posts_go_out_if_etm_holds_the_first_message_of_their_topic(etm, caplog, held):
+    bot, qq = FakeBot(), FakeQQ({"": (posts(11, 1, 2), "")})
+    send = bot.do_api_request
+    if held == "rename":
+        QzoneAuthor.create(uin=11, name="旧昵称", thread_id=11, intro_id=1, pinned=True, bot_id=1)
+
+    def request(endpoint, api_kwargs, **timeouts):
+        if "QQ：11" in api_kwargs["rich_message"]["html"]:
+            raise TimedOut from ReadTimeout("")
+        return send(endpoint, api_kwargs, **timeouts)
+
+    bot.do_api_request = request
+    mirror = start(etm, bot, qq)
+    drain(mirror)
+    assert sent_by(bot) == [("p1", 1), ("p2", 1)] and len(bot.sends) == 2
+    assert not QzonePost.select().where(QzonePost.error.is_null(False)).exists()
+    ((number, *_, row_held),) = mirror.queued()
+    lines = warnings(caplog, "QQ Zone")
+    assert row_held and lines and all(line.endswith(f": ETM holds it in its queue as row {number}") for line in lines)
+
+
+@pytest.mark.parametrize(
+    "failure, held",
+    [
+        (DeliveryUncertainError, True),
+        (InvalidQueuedPayloadError, True),
+        (MissingQueuedExternalMediaError, False),
+        (RequiredSenderUnavailableError, False),
+        (QueuePersistenceError, False),
+        (SchedulerStoppedError, False),
+    ],
+)
+def test_a_post_is_given_up_only_if_etm_holds_it(etm, monkeypatch, failure, held):
+    bot, answer = FakeBot(), Future()
+    person(11, 1)
+    mirror = start(etm, bot, FakeQQ({"": (posts(11, 1), "")}))
+    assert not mirror.fetch_page()
+    answer.set_exception(failure("the reason"))
+    with monkeypatch.context() as patch:
+        patch.setattr(etm.manager, "_enqueue_requests", lambda *_, **__: ("5", answer))
+        if held:
+            assert mirror.send_next(mirror.main)
+        else:
+            with pytest.raises(failure):
+                mirror.send_next(mirror.main)
+    assert QzonePost.get().error == ("ETM holds it in its queue as row 5" if held else None)
+    drain(mirror)
+    assert len(bot.sends) == (0 if held else 1)
+
+
+def test_no_other_post_is_sent_while_two_wait_for_telegrams_limit(etm, monkeypatch):
+    main, calls = FakeBot(), []
+    records = add_bots(main, 2, 3)
+    for bot in (main, *(record.bot for record in records)):
+        person(10 + bot.me.id, bot.me.id)
+
+        def request(*args, send=bot.do_api_request, number=bot.me.id, **kwargs):
+            calls.append(number)
+            if len(calls) <= 2:
+                raise RetryAfter(1)  # e.g. too many GIFs
+            return send(*args, **kwargs)
+
+        bot.do_api_request = request
+    mirror = start(etm, main, FakeQQ({"": ([*posts(11, 1), *posts(12, 2), *posts(13, 3)], "")}))
+    assert not mirror.fetch_page()
+    with sending(mirror, monkeypatch):
+        until(lambda: len(sent_by(main)) == 3)
+    assert len(calls) == 5 and len(set(calls[:2])) == 2 and calls[2] in calls[:2]
+
+
+def test_stickers_are_sent_beside_two_posts_that_take_long_to_upload(etm, monkeypatch):
+    main = FakeBot()
+    bots = [main, *(record.bot for record in add_bots(main, 2, 3, 4))]
+    for number in (1, 2, 3, 4):
+        person(10 + number, number)
+    mirror = start(etm, main, FakeQQ({"": ([post for n in (1, 2, 3, 4) for post in posts(10 + n, n)], "")}))
+    assert not mirror.fetch_page()
+    calls = [hold(bot) for bot in bots]
+    with sending(mirror, monkeypatch):
+        until(lambda: sum(taken.is_set() for taken, _ in calls) == 2)
+        sleep(0.3)  # time for others
+        for mode in ("blocking", "eventual", "low"):  # live ones, and one that ETM sends when nothing else waits
+            sticker = {"chat_id": CHAT, "sticker": "file", "_slave_id": "milkice.qq private_1", "_send_mode": mode}
+            etm.manager._enqueue_requests([QueueRequest("send_sticker", (), sticker)])[1].result(3)
+        assert not sent_by(main)  # both posts are still under way
+        for _, answer in calls:
+            answer.set()
+        until(lambda: len(sent_by(main)) == 4)
+
+
+def test_a_topic_that_takes_longer_than_etm_waits_for_it_is_made_once(etm, monkeypatch):
+    monkeypatch.setattr(Manager, "BLOCKING_SEND_TIMEOUT", 0.1)
+    bot = FakeBot()
+    create = bot.create_forum_topic
+    bot.create_forum_topic = wraps(create)(lambda *args, **kwargs: sleep(0.5) or create(*args, **kwargs))
+    drain(start(etm, bot, FakeQQ({"": ([A0], "")})))
+    assert [entry[0] for entry in bot.log] == ["topic", "send", "pin", "send"]
+
+
+def test_a_post_that_waits_when_efb_stops_is_sent_once_after_the_restart(etm, monkeypatch, caplog):
+    caplog.set_level("INFO")
+    monkeypatch.setattr(mirror_module, "STOP_WAIT", 0.5)
+    bot, qq = FakeBot(), FakeQQ({"": (posts(11, 1, 2), "")})
+    person(11, 1)
+    mirror, send = start(etm, bot, qq), bot.do_api_request
+    assert not mirror.fetch_page()
+    bot.do_api_request = Mock(side_effect=RetryAfter(1))
+    with sending(mirror, monkeypatch):
+        until(lambda: bot.do_api_request.called)
+        stop = threading.Thread(target=mirror.stop)
+        stop.start()
+        until(mirror.stopped.is_set)
+        sticker = {"chat_id": -100, "sticker": "file", "_slave_id": "milkice.qq private_1", "_send_mode": "eventual"}
+        etm.manager._enqueue_requests([QueueRequest("send_sticker", (), sticker)])[1].result(3)
+        assert stop.is_alive()  # live messages go on meanwhile
+        stop.join(2)
+        assert not stop.is_alive()
+        etm.manager.stop()  # ETM's own stop comes after the plugin's
+    assert "QQ Zone mirror stopped; 1 of its messages wait in ETM's queue for the next start" in caplog.text
+    assert not bot.sends and not QzonePost.select().where(QzonePost.error.is_null(False)).exists()
+    bot.do_api_request = send
+    drain(start(etm, bot, qq))
+    assert sent_by(bot) == [("p1", 1), ("p2", 1)] and len(bot.sends) == 2
 
 
 def test_the_saved_files_of_a_post_are_fetched_four_at_a_time(etm, monkeypatch, server):

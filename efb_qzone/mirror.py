@@ -16,7 +16,7 @@ from base64 import b64encode
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import cache, partial
 from http.client import HTTPResponse
 from io import BytesIO
@@ -231,7 +231,6 @@ class Draft:
     message_id: int | None = None
     sent_at: float | None = None  # if an earlier run of EFB sent it
     files: dict[str, InputMedia | None] = field(default_factory=dict)  # by media id; None if there is none to be had
-    refused: list[tuple[Media, InputMedia]] = field(default_factory=list)  # what ETM left out, as Telegram refused it
     stills: frozenset[str] = frozenset()  # videos that show as their still picture
     plain: bool = False  # without custom emoji
 
@@ -543,13 +542,11 @@ class Mirror:
         return min(bot_ids, key=lambda bot_id: load[bot_id])
 
     def send_next(self, bot: Bot) -> bool:
-        """Send the next post for this bot; False when there is none. The result is saved as soon as ETM has Telegram's
-        answer, so that whatever happens to the edit after it, the post is not sent again."""
+        """Send the next post for this bot; False when there is none."""
         post = self.choose(bot)
         if post is None:
             return False
         row, now = json.loads(post.raw), time.time()
-        draft = None
         with bot.copies:
             try:
                 thread = self.topic(post.uin, row["userinfo"]["user"].get("nickname"), bot)
@@ -571,16 +568,11 @@ class Mirror:
                 return True
             except Marked:  # nothing is written, so that the mark stays
                 return True
-            except Held as error:
-                log.warning("QQ Zone post %s: %s, going on without it", post.id, error)
+            except (BadRequest, Held) as error:
+                log.warning("QQ Zone post %s cannot be sent, going on without it: %s", post.id, error)
                 post.error = str(error)
-            except BadRequest as error:
-                log.warning("QQ Zone post %s cannot be sent, going on without it: %s", post.key, error)
-                post.error = str(error)
-            with connection_scope(database):
-                post.save(only=[QzonePost.message_id, QzonePost.error, QzonePost.dated])
-            if post.message_id:
-                self.finish(draft)
+        with connection_scope(database):
+            post.save(only=[QzonePost.message_id, QzonePost.error, QzonePost.dated])
         return True
 
     def date_next(self) -> bool:
@@ -605,7 +597,6 @@ class Mirror:
         try:  # a timeout or network error goes up: the edit is tried again
             with self.main.copies:
                 self.send(draft, whole=True)
-                self.finish(draft)
             post.dated = True
         except (BadRequest, Unconfirmed, Held) as error:
             log.warning("QQ Zone post %s: its message was not edited to show its time: %s", post.key, error)
@@ -640,7 +631,6 @@ class Mirror:
             author.intro_id = draft.message_id
             with connection_scope(database):
                 author.save()
-            self.finish(draft)
             self.unknown.pop(uin, None)
         if not author.pinned:  # a timeout or network error goes up: the post waits and the pin is tried again
             try:
@@ -725,9 +715,7 @@ class Mirror:
             build = partial(render_intro, author.uin, name, self.chat_link(author.uin))
             for sender in dict.fromkeys((self.main, bot)):
                 try:
-                    draft = Draft(sender, author.uin, author.thread_id, build, message_id=author.intro_id)
-                    self.send(draft)
-                    self.finish(draft)
+                    self.send(Draft(sender, author.uin, author.thread_id, build, message_id=author.intro_id))
                     break
                 except (BadRequest, Held) as error:  # e.g. it was deleted: only the topic is renamed
                     answer = error
@@ -842,37 +830,10 @@ class Mirror:
             log.warning("QQ Zone %s is sent without media or custom emoji after: %s", draft.name, error)
             self.hand_over(draft)
 
-    def finish(self, draft: Draft) -> None:
-        """After the message is saved: if Telegram refused some of its files, edit it to show the still pictures of the
-        videos and GIFs among them, and a note for the others. If that fails, the message stays as it is."""
-        failure = ""
-        if draft.refused:
-            edit = replace(draft, files=dict(draft.files), refused=[])
-            for item, file in draft.refused:
-                if isinstance(file, InputMediaAnimation):
-                    edit.files[item.id] = upload(item, file.media.input_file_content, moving=False)
-                elif item.still:
-                    del edit.files[item.id]
-                    edit.stills |= {item.id}
-            try:
-                self.collect(edit)
-                self.hand_over(edit)
-                if stills := sum(edit.files[item.id] is not None for item, _ in draft.refused):
-                    log.warning("QQ Zone %s: Telegram refused %d files, now each a still picture", draft.name, stills)
-                draft = edit
-            except SchedulerStoppedError:  # ETM makes the edit after the restart
-                raise
-            except Exception as error:  # noqa: BLE001 - the message is sent, whatever the reason
-                failure = f"; it could not be edited: {error}"
-        lost = sum(file is None for file in draft.files.values())
-        if lost and not draft.plain:
-            text = "QQ Zone %s is sent without %d of its %d media files%s"
-            log.warning(text, draft.name, lost, len(draft.files), failure)
-
     def hand_over(self, draft: Draft) -> None:
         """Have ETM send the draft or edit its message once it has nothing else to send, and wait for Telegram's answer.
         ETM waits out Telegram's limits and tries again when there is no connection. If Telegram's answer was lost
-        twice, it holds the row: ``Held``. The draft gets the message's ID and, for an edit, the files' IDs."""
+        twice, it holds the row: ``Held``. The draft gets the message's ID."""
         html, media = draft.content()
         bot, chat = draft.bot, GroupChat(module_id=SOURCE, uid=str(draft.uin), with_self=False)
         request = {
@@ -918,9 +879,7 @@ class Mirror:
             if bot.auxiliary:
                 bot.auxiliary.update_membership(self.chat, False)
             raise
-        for item, file_id in zip(media, message.api_kwargs[RICH_MEDIA_KEY]):
-            file = draft.files[item.id]
-            draft.files[item.id] = type(file)(file_id) if file_id else None
-            if not file_id:
-                draft.refused.append((item, file))
+        lost = len(draft.files) - sum(map(bool, message.api_kwargs[RICH_MEDIA_KEY]))  # ETM leaves out what is refused
+        if lost and not draft.plain:
+            log.warning("QQ Zone %s is sent without %d of its %d media files", draft.name, lost, len(draft.files))
         draft.message_id = message.message_id
