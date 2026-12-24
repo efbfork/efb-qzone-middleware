@@ -238,6 +238,8 @@ class Mirror:
             return False
         self.refusals = 0
         rows, cursor = data.get("vFeeds") or [], data.get("attachinfo") or ""
+        # QQ may give a count of 1 or 2, but a page asked with that lacks nearly all posts of some friends
+        cursor = re.sub(r"(emptyRetryCount(?:=|%3D))\d+", r"\g<1>0", cursor)
         ended = None
         if not rows:
             ended = "no posts"

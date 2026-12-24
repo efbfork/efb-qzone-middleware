@@ -553,21 +553,22 @@ def test_restart_resumes_reading_and_sending(etm):
 
 
 def test_later_passes_read_new_posts_until_stored_ones_and_follow_renames(etm):
-    qq = FakeQQ({"": ([A2], "c2"), "c2": ([A0], "")})
+    qq = FakeQQ({"": ([A2], "emptyRetryCount=1&c2"), "emptyRetryCount=0&c2": ([A0], "")})
     bot = FakeBot()
     mirror = start(etm, bot, qq)
     drain(mirror)
     qq.calls.clear()
 
     renamed = [row(f"n{n}", 10001, "新昵称", 200 + n * 50, f"新的第 {n} 条") for n in (1, 2, 3)]
-    qq.pages = {"": ([renamed[2], renamed[1]], "n2"), "n2": ([renamed[0], A2], "n3")}
+    given, asked = "emptyRetryCount%3D2%26n2", "emptyRetryCount%3D0%26n2"  # asked with 2, QQ would leave out posts
+    qq.pages = {"": ([renamed[2], renamed[1]], given), asked: ([renamed[0], A2], "n3")}
     assert mirror.fetch_page()
     assert not mirror.send_next()  # the oldest new post is on the next page: nothing is sent before it is read
     drain(mirror)
-    assert qq.calls == ["", "n2"]  # stopped at the page that reached the stored posts
+    assert qq.calls == ["", asked]  # stopped at the page that reached the stored posts
 
     drain(mirror)
-    assert qq.calls == ["", "n2", ""]  # the newest page already reaches them
+    assert qq.calls == ["", asked, ""]  # the newest page already reaches them
 
     texts = [rich["html"] for _, _, _, rich, _ in bot.sends]
     assert [next(i for i, html in enumerate(texts) if f"新的第 {n} 条" in html) for n in (1, 2, 3)] == [3, 4, 5]
