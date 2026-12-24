@@ -71,7 +71,7 @@ def download(item: Media) -> bytes | None:
             data = response.read(MAX_DOWNLOAD + 1)
             if response.status != 200 or response.length or not 0 < len(data) <= MAX_DOWNLOAD:
                 raise ValueError("not a whole file")  # length: announced, but not read
-            if item.still and response.headers.get_content_maintype() != "video":
+            if item.kind == "video" and data[4:8] != b"ftyp":  # the type that QQ announces can be wrong
                 raise ValueError("not a video")
             return data
     except Exception as error:  # noqa: BLE001 - a missing file becomes a note in the message

@@ -55,6 +55,7 @@ from efb_qzone.render import render
 
 CHAT = -1001234567890
 FACES = {5: {"custom_emoji_id": "5000", "emoji": "😢"}}
+MP4 = b"\0\0\0\x18ftypmp42"  # how a video begins
 
 
 class Crash(BaseException):
@@ -804,6 +805,29 @@ def test_pictures_that_cannot_be_downloaded_are_left_out_with_a_note(etm, monkey
     assert warnings(caplog, "is sent without")[-1] == "QQ Zone post 1 is sent without 1 of its 2 media files"
 
 
+def test_what_a_link_gives_is_sent_as_a_video_only_if_it_is_one(etm, monkeypatch):
+    own, quoted, announced_as_picture = [clip(number)["videodata"] for number in range(3)]
+    original = {"cell_userinfo": {"user": {"uin": 10002, "nickname": "原作者"}}, "cell_video": quoted}
+    rows = [
+        row("v1", 10001, "昵称A", 1, "网页", video=own),
+        row("v2", 10001, "昵称A", 2, "图片", original=original),
+        row("v3", 10001, "昵称A", 3, "视频", video=announced_as_picture),
+    ]
+    page, image = b"<!DOCTYPE html><html></html>", png(1, 1)
+    links = {
+        own["videourl"]: ("text/html", page, len(page)),
+        quoted["videourl"]: ("video/mp4", image, len(image)),
+        announced_as_picture["videourl"]: ("image/heic", MP4, len(MP4)),
+    }
+    answer_downloads(monkeypatch, links)
+    bot = FakeBot()
+    drain(start(etm, bot, FakeQQ({"": (rows[::-1], "")})))
+
+    posts = [(rich, files) for *_, rich, files in bot.sends[1:]]  # after the topic's first message
+    assert [[file.input_file_content for file in files.values()] for _, files in posts] == [[], [], [MP4]]
+    assert ["[1 个图片或视频无法加载]" in rich["html"] for rich, _ in posts] == [True, True, False]
+
+
 def test_a_post_with_more_pictures_than_the_feed_links_to_it_in_qq_zone():
     post = row("m2", 10001, "昵称A", 1, "十二张", 9)
     post["pic"]["uploadnum"] = 12
@@ -1033,7 +1057,7 @@ def test_videos_among_the_pictures_are_sent_as_videos_or_else_as_their_still_pic
         row("s4", 10001, "昵称A", 4, original=quoted(7)),
     ]
     links = {picture(number)["photourl"]["1"]["url"]: ("image/jpeg", b"%d" % number, 1) for number in (2, 4)}
-    links["https://photovideo.photo.qq.com/6.f20.mp4"] = ("video/mp4", b"linked", 6)
+    links["https://photovideo.photo.qq.com/6.f20.mp4"] = ("video/mp4", MP4, len(MP4))
     answer_downloads(monkeypatch, links)
     monkeypatch.setattr(Mirror, "max_upload", 13, raising=False)
     bot = FakeBot()
@@ -1057,7 +1081,7 @@ def test_videos_among_the_pictures_are_sent_as_videos_or_else_as_their_still_pic
     assert [{key: file.input_file_content for key, file in files.items()} for _, files in posts] == [
         {"p0": b"one", "p1": b"2", "p2": b"three"},
         {"v0": b"own", "p0": b"large", "p1": b"still"},  # too large with all its videos
-        {"o0": b"linked"},  # not saved, but its link works
+        {"o0": MP4},  # not saved, but its link works
         {"o0": b"still"},
     ]
     assert [rich["html"].split("</p>", 1)[1] for rich, _ in posts[2:]] == [  # after the time
