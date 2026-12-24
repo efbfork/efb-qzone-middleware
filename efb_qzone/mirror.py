@@ -163,7 +163,6 @@ class Mirror:
         self.chat, self.poll_interval = chat, poll_interval
         self.saved = saved
         self.bot_manager, self._qq = bot_manager or coordinator.master.bot_manager, qq
-        self.main = self.bot_manager.me.id
         self.handing_over = threading.Lock()  # held from the choice of a post until it is marked
         self.stopped = threading.Event()
         self.refusals = 0
@@ -309,7 +308,7 @@ class Mirror:
                     delay = ERROR_DELAY
 
     def send_next(self) -> bool:
-        """Hand the oldest post over to ETM, which does all the rest; False if there is none, or if it has to wait.
+        """Hand the oldest post over to ETM, which does all the rest; False if there is none.
 
         Nothing is sent before the first full read of the feed ends, nor while a later read is under way: a read
         stores the newest page first, and the older posts of its later pages must go out before those of the first.
@@ -336,10 +335,7 @@ class Mirror:
             author = self.topic(post.uin, name)
         except BadRequest as error:
             return self.leave_out(post, str(error))
-        bot_id = self.choose_bot(author)
-        if bot_id is None:
-            return False
-        self.hand_over(author, bot_id, build, post, message_thread_id=author.thread_id)
+        self.hand_over(author, build, post, message_thread_id=author.thread_id)
         post.message_id, post.dated = 0, late
         with connection_scope(database):
             post.save(only=[QzonePost.message_id, QzonePost.dated])
@@ -352,28 +348,6 @@ class Mirror:
         with connection_scope(database):
             post.save(only=[QzonePost.error])
         return True
-
-    def choose_bot(self, author: QzoneAuthor) -> int | None:
-        """The bot that sends for the poster. None: one is still to be chosen, once ETM knows which are in the group.
-
-        A poster keeps their bot; whether it can send is for ETM to find out. One without a bot gets the one whose
-        posters have the fewest posts.
-        """
-        if author.bot_id is not None:
-            return author.bot_id
-        pool = self.bot_manager.bot_pool
-        usable = {self.main: True} | {
-            bot.bot_id: not bot.disabled and bot.check_membership_tri(self.chat) for bot in (pool.bots if pool else [])
-        }
-        if None in usable.values():
-            return None
-        free = [bot_id for bot_id in usable if usable[bot_id]]
-        with connection_scope(database):
-            posts = QzonePost.select(QzoneAuthor.bot_id, fn.COUNT(QzonePost.id)).group_by(QzoneAuthor.bot_id)
-            load = dict(posts.join(QzoneAuthor, on=QzonePost.uin == QzoneAuthor.uin).tuples())
-            author.bot_id = min(free, key=lambda bot_id: load.get(bot_id, 0))
-            author.save()
-        return author.bot_id
 
     def topic(self, uin: int, name: str) -> QzoneAuthor:
         """The poster with their topic and its pinned first message, made now if they are missing. When they rename, the
@@ -439,9 +413,8 @@ class Mirror:
             author.save()
 
     def hand_over_intro(self, author: QzoneAuthor, name: str, **place: int) -> Future:
-        return self.hand_over(
-            author, self.main, partial(render_intro, author.uin, name, self.chat_link(author.uin)), **place
-        )
+        build = partial(render_intro, author.uin, name, self.chat_link(author.uin))
+        return self.hand_over(author, build, _required_sender_bot_id="__main__", **place)
 
     @staticmethod
     def chat_link(uin: int) -> tuple[str, str] | None:
@@ -530,12 +503,10 @@ class Mirror:
             log.warning("QQ Zone %s is sent without %d of its %d media files", name, len(dropped), len(files))
         return html, [files[item.id] for item in media]
 
-    def hand_over(
-        self, author: QzoneAuthor, bot_id: int, build: partial, post: QzonePost | None = None, **place: int
-    ) -> Future:
+    def hand_over(self, author: QzoneAuthor, build: partial, post: QzonePost | None = None, **place) -> Future:
         """Put a post or the first message of a topic into ETM's queue, or an edit if ``place`` is a message. ETM sends
-        the messages of a topic one after the other and holds one that Telegram refuses. The result is Telegram's
-        answer; nobody waits for that to a post."""
+        the messages of a topic one after the other, picks the bot for each unless ``place`` names one, and holds one
+        that Telegram refuses. The result is Telegram's answer; nobody waits for that to a post."""
         name = f"post {post.id}" if post else f"first message of topic {author.thread_id}"
         context = None
         if post:  # so that ETM records it in its message log
@@ -552,7 +523,6 @@ class Mirror:
                 "write_timeout": CALL_TIMEOUT,
                 "_send_mode": "eventual",
                 "_slave_id": f"{SOURCE} {author.uin}",
-                "_required_sender_bot_id": "__main__" if bot_id == self.main else str(bot_id),
             } | place
             call = QueueRequest("edit_message_text" if "message_id" in place else "send_message", (), request)
             return self.bot_manager._enqueue_requests([call], db_log_context=context)[1]

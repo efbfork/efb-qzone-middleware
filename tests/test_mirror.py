@@ -453,21 +453,6 @@ def run_send_loop(mirror: Mirror) -> None:
     settle(mirror.bot_manager)
 
 
-def add_bots(main: FakeBot, *bot_ids: int) -> list[AuxiliaryBot]:
-    """ETM's records of other bots in the group, whose messages are logged with the main bot's. Telegram does not answer
-    when ETM asks whether they are members: the tests tell ETM."""
-    records = []
-    for bot_id in bot_ids:
-        bot, record = FakeBot(), AuxiliaryBot(f"{bot_id}:token")
-        bot.me, bot.ids, bot.log, bot.senders = SimpleNamespace(id=bot_id), main.ids, main.log, main.senders
-        record.bot_id, record.bot, record._start_membership_probe = bot_id, bot, lambda chat: None
-        record._rate_limiter = NoLimits()
-        record.update_membership(CHAT, True)
-        records.append(record)
-    main.records = records
-    return records
-
-
 @contextmanager
 def sending(mirror: Mirror, monkeypatch):
     """The send loop runs in its own thread."""
@@ -1005,7 +990,7 @@ def test_posts_wait_while_the_server_of_saved_files_does_not_give_them(etm, monk
 
 def test_a_post_that_etm_does_not_take_waits_and_nothing_is_left_of_its_files(etm, monkeypatch, server):
     post = row("k1", 11, "昵称", 1, "两张图", 2)
-    person(11, 1)
+    person(11)
     for name in ("p0.jpg", "p1.jpg"):
         saved(server.folder, post, name).write_bytes(b"picture")
     copies, seen, create = [], [], tempfile.TemporaryFile
@@ -1160,47 +1145,19 @@ def test_a_saved_video_of_more_than_50_mb_is_sent_through_a_local_bot_api_server
     assert bot.timeouts == (transfer_timeout(120, sum(sizes), 10),) * 2
 
 
-def person(number: int, bot_id: int | None = None) -> None:
-    """A person who has their topic, and their bot if it is given."""
-    QzoneAuthor.create(uin=number, name="昵称", thread_id=number, intro_id=1, pinned=True, bot_id=bot_id)
+def person(number: int) -> None:
+    """A person who has their topic."""
+    QzoneAuthor.create(uin=number, name="昵称", thread_id=number, intro_id=1, pinned=True)
 
 
 def posts(uin: int, *times: int) -> list[dict]:
     return [row(f"p{time}", uin, "昵称", time, "说说") for time in times]
 
 
-def test_each_person_has_one_bot_also_after_a_restart(etm, monkeypatch):
-    rows = [*posts(11, 1, 5, 6, 7, 11, 12), *posts(12, 2, 8, 10), *posts(13, 3, 9), *posts(14, 4)]
-    qq = FakeQQ({"": (rows, "")})
-    main = FakeBot()
-    records = add_bots(main, 2, 3, 4, 5)
-    records[2].update_membership(CHAT, False)
-    records[3].disabled = True
-    person(11)  # the topics of the others are made with their first posts
-    mirror = start(etm, main, qq)
-    records[1]._membership_cache.clear()
-    drain(mirror)
-    assert not queued(etm.manager) and not sent_by(main)  # nobody gets a bot while it is not known who is in the group
-    records[1].update_membership(CHAT, True)
-    drain(mirror)
-
-    owners = {11: 1, 12: 2, 13: 3, 14: 3}  # the person of post 4 goes to the bot with 2 posts, not to one with 3 or 6
-    assert dict(QzoneAuthor.select(QzoneAuthor.uin, QzoneAuthor.bot_id).tuples()) == owners
-    person_of = {post["id"]["cellid"]: post["userinfo"]["user"]["uin"] for post in rows}
-    assert sent_by(main) == [(f"p{n}", owners[person_of[f"p{n}"]]) for n in range(1, 13)]
-    assert {main.senders[author.intro_id] for author in QzoneAuthor.select().where(QzoneAuthor.uin != 11)} == {1}
-
-    qq.pages = {"": (posts(11, 13) + posts(12, 14) + rows, "")}
-    drain(start(etm, main, qq))  # after a restart
-    assert sent_by(main)[12:] == [("p13", 1), ("p14", 2)]
-
-
 def test_etm_has_a_post_under_its_key_in_its_queue_and_after_a_restart_in_its_message_log(etm, monkeypatch):
-    main = FakeBot()
-    (record,) = add_bots(main, 2)
-    record.disabled = True  # the post still names the person's bot: whether that can send is for ETM to find out
-    person(11, 2)
-    mirror = start(etm, main, qq := FakeQQ({"": (posts(11, 1), "")}))
+    bot = FakeBot()
+    person(11)
+    mirror = start(etm, bot, qq := FakeQQ({"": (posts(11, 1), "")}))
     assert not mirror.fetch_page()
     monkeypatch.setattr(Manager, "paused", True)
     assert mirror.send_next() and queued(etm.manager) == [("p1", False)]
@@ -1209,14 +1166,12 @@ def test_etm_has_a_post_under_its_key_in_its_queue_and_after_a_restart_in_its_me
     queue, columns = etm.manager._outbound_queue, "priority, operation, slave_id, required_sender_bot_id"
     with queue._lock:
         rows = queue.connection.execute(f"SELECT {columns} FROM outbound_queue").fetchall()
-    assert rows == [(0, "send_message", "qzone.mirror 11", "2")]
-    Manager.paused = record.disabled = False
-    drain(start(etm, main, qq))  # after a restart ETM sends it, and the plugin does not hand it over again
+    assert rows == [(0, "send_message", "qzone.mirror 11", None)]
+    Manager.paused = False
+    drain(start(etm, bot, qq))  # after a restart ETM sends it, and the plugin does not hand it over again
     (log,) = MsgLog.select().where(MsgLog.slave_origin_uid == "qzone.mirror 11")
-    assert (log.slave_message_id, log.master_msg_id) == (post.key, f"{CHAT}.{main.sends[0][2]}")
-    assert (
-        len(main.sends) == 1 and log.sender_bot_id == "2" and main.sends[0][3].keys() == {"html"}
-    )  # a rich message without files
+    assert (log.slave_message_id, log.master_msg_id) == (post.key, f"{CHAT}.{bot.sends[0][2]}")
+    assert len(bot.sends) == 1 and bot.sends[0][3].keys() == {"html"}  # a rich message without files
 
 
 def test_a_topic_that_takes_longer_than_etm_waits_for_it_is_made_once(etm, monkeypatch):
@@ -1264,11 +1219,14 @@ def test_a_new_topic_is_saved_and_gets_its_first_message_10_seconds_later(etm, m
     assert waits == [(10, ["topic"], 1)] and len(bot.sends) == 3
 
 
-def test_a_persons_posts_arrive_in_order_through_their_bot(etm, monkeypatch, server):
-    main = FakeBot()
-    (record,) = add_bots(main, 2)
-    person(11, 2)
-    person(12, 1)
+def test_a_persons_posts_arrive_in_order_whichever_bot_sends_them(etm, monkeypatch, server):
+    main, other, record = FakeBot(), FakeBot(), AuxiliaryBot("2:token")
+    other.me, other.ids, other.log, other.senders = SimpleNamespace(id=2), main.ids, main.log, main.senders
+    record.bot_id, record.bot, record._rate_limiter = 2, other, NoLimits()
+    record.update_membership(CHAT, True)
+    main.records = [record]
+    person(11)
+    person(12)
     video = {"videourl": "https://photovideo.photo.qq.com/v.f20.mp4"}
     rows = [
         row("p1", 11, "昵称", 1, "长视频", video=video),
@@ -1284,23 +1242,24 @@ def test_a_persons_posts_arrive_in_order_through_their_bot(etm, monkeypatch, ser
     for number in range(9):
         saved(server.folder, rows[3], f"p{number}.jpg").write_bytes(gif(2))
     saved(server.folder, rows[6], "p0.jpg").write_bytes(gif(2))
-    floods = iter([RetryAfter(1)])
+    # Telegram takes only so many GIFs from a bot: the main bot has to wait for long, and then the other one too
+    floods = {main: [RetryAfter(300)], other: [RetryAfter(1)]}
 
-    def slowly(send):
+    def slowly(bot, send):
         def request(endpoint, api_kwargs, **timeouts):
             html = api_kwargs["rich_message"]["html"]
             if "被拒" in html:
                 raise BadRequest("Refused")
-            if "动图" in html and (flood := next(floods, None)):  # Telegram takes only so many GIFs from a bot
-                raise flood
+            if "动图" in html and floods[bot]:
+                raise floods[bot].pop()
             answer = send(endpoint, api_kwargs, **timeouts)
             sleep(sum(len(file.input_file_content) for file in main.sends[-1][4].values()) / 10_000_000)
             return answer
 
         return request
 
-    for bot in (main, record.bot):
-        bot.do_api_request = slowly(bot.do_api_request)
+    for bot in (main, other):
+        bot.do_api_request = slowly(bot, bot.do_api_request)
     mirror, handed = start(etm, main, FakeQQ({"": (rows[::-1], "")}), saved=server.saved), []
     take = etm.manager._enqueue_requests
 
@@ -1316,14 +1275,14 @@ def test_a_persons_posts_arrive_in_order_through_their_bot(etm, monkeypatch, ser
         settle(etm.manager)
 
     assert handed == [f"p{number}" for number in range(1, 10)]
-    assert [entry for entry in sent_by(main) if entry[1] == 2] == [(f"p{n}", 2) for n in (1, 3, 4, 7, 8, 9)]
-    assert [entry for entry in sent_by(main) if entry[1] == 1] == [("p2", 1), ("p6", 1)]
-    assert queued(etm.manager) == [("p5", True)] and next(floods, None) is None
+    arrived = [("p1", 1), ("p3", 1), ("p4", 2), ("p7", 2), ("p8", 2), ("p9", 2)]  # ETM stays with the other bot
+    assert [entry for entry in sent_by(main) if entry[0] not in ("p2", "p6")] == arrived
+    assert queued(etm.manager) == [("p5", True)] and floods == {main: [], other: []}
 
 
 def test_posts_that_wait_together_stay_messages_of_their_own(etm, monkeypatch):
     bot, rows = FakeBot(), [row(f"p{n}", 11, "昵称", n, f"第 {n} 条") for n in (1, 2, 3)]
-    person(11, 1)
+    person(11)
     mirror = start(etm, bot, FakeQQ({"": (rows[::-1], "")}))
     assert not mirror.fetch_page()
     monkeypatch.setattr(Manager, "paused", True)
@@ -1342,7 +1301,7 @@ def test_posts_that_wait_together_stay_messages_of_their_own(etm, monkeypatch):
 
 def test_a_marked_post_is_kept_back_until_the_mark_is_gone(etm, monkeypatch):
     bot, mark = FakeBot(), QzonePost.update(error="paused")
-    person(11, 1)
+    person(11)
     mirror = start(etm, bot, FakeQQ({"": (posts(11, 1, 2, 3), "")}))
     assert not mirror.fetch_page()
     mark.where(QzonePost.time == 1).execute()
