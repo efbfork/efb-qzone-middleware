@@ -30,7 +30,6 @@ class Media:
     size: tuple[int, int] = (0, 0)  # width and height, of a video those of its cover; 0 when the feed has none
     still: bool = False  # a video from among the pictures: the feed also has a still picture of it
     duration: int = 0  # a video's length in seconds; 0 when the feed does not know it
-    gif: bool = False  # the feed marks the picture as a GIF; some GIFs have no mark
 
 
 def text_html(text: str, faces: dict) -> str:
@@ -79,7 +78,7 @@ def photos(picdata, prefix: str, stills: frozenset[str]) -> list[Media]:
         full = sizes.get("1") or sizes.get("0") or {}  # "1" is full size on m.qpic.cn
         if url := full.get("url"):
             size = (full.get("width") or 0, full.get("height") or 0)
-            item = Media(f"{prefix}{len(items)}", "photo", url, size, gif=photo.get("type") == 2)
+            item = Media(f"{prefix}{len(items)}", "photo", url, size)
             video = [] if item.id in stills else videos(item.id, photo.get("videodata"), still=True)
             items += video or [item]
     return items

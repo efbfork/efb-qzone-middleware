@@ -15,7 +15,7 @@ import time
 import urllib.request
 from base64 import b64encode
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
 from http.client import HTTPResponse
@@ -357,8 +357,7 @@ class Mirror:
         """The bot that sends for the poster. None: one is still to be chosen, once ETM knows which are in the group.
 
         A poster keeps their bot; whether it can send is for ETM to find out. One without a bot gets the one whose
-        posters have the fewest posts; for a poster with GIFs, the two bots that ETM tries first for its own messages
-        are left out if there are at least two others.
+        posters have the fewest posts.
         """
         if author.bot_id is not None:
             return author.bot_id
@@ -369,27 +368,12 @@ class Mirror:
         if None in usable.values():
             return None
         free = [bot_id for bot_id in usable if usable[bot_id]]
-        # ETM tries the main bot first, then the others in the order of their IDs as text
-        others = sorted((bot_id for bot_id in free if bot_id != self.main), key=str)[1:]
         with connection_scope(database):
-            if len(others) >= 2 and self.has_gifs(author.uin):
-                free = others
             posts = QzonePost.select(QzoneAuthor.bot_id, fn.COUNT(QzonePost.id)).group_by(QzoneAuthor.bot_id)
             load = dict(posts.join(QzoneAuthor, on=QzonePost.uin == QzoneAuthor.uin).tuples())
             author.bot_id = min(free, key=lambda bot_id: load.get(bot_id, 0))
             author.save()
         return author.bot_id
-
-    @staticmethod
-    def has_gifs(uin: int) -> bool:
-        """Whether the feed marks a picture in one of the poster's stored posts as a GIF."""
-        posts = QzonePost.select(QzonePost.raw).where(QzonePost.uin == uin).tuples()
-        # '"type": 2' is in every post with a marked GIF; most posts do not have it and need not be read
-        for (raw,) in posts:
-            with suppress(Exception):  # a post that cannot be rendered is left out when its turn comes
-                if '"type": 2' in raw and any(item.gif for item in render(json.loads(raw), {})[1]):
-                    return True
-        return False
 
     def topic(self, uin: int, name: str) -> QzoneAuthor:
         """The poster with their topic and its pinned first message, made now if they are missing. When they rename, the

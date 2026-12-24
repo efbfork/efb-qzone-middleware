@@ -1195,30 +1195,6 @@ def test_each_person_has_one_bot_also_after_a_restart(etm, monkeypatch):
     assert sent_by(main)[12:] == [("p13", 1), ("p14", 2)]
 
 
-@pytest.mark.parametrize(
-    ("bot_ids", "owners"),
-    [((30, 200, 4), {11: 30, 12: 1, 13: 4, 14: 200}), ((30, 200), {11: 1, 12: 30, 13: 200, 14: 30})],
-    ids=["two other bots", "one other bot"],
-)
-def test_people_with_gifs_get_none_of_the_two_bots_that_etm_uses_most_if_there_are_two_others(etm, bot_ids, owners):
-    marked = {"picdata": [picture(0), picture(1) | {"type": 2}]}
-    rows = [
-        row("p1", 11, "昵称", 1, "说说"),
-        row("p2", 12, "昵称", 2, "说说", 2),
-        row("p3", 13, "昵称", 3, "转发", original={"cell_pic": marked}),
-        row("p4", 14, "昵称", 4, "说说", vote={"type": 2}),
-        row("p5", 11, "昵称", 5, "动图", pic=marked),
-        row("p6", 11, "昵称", 6, summary="not what the feed gives", vote={"type": 2}),  # read before p5
-    ]
-    main = FakeBot()
-    add_bots(main, *bot_ids)  # ETM's order is 200, 30, 4
-    mirror = start(etm, main, FakeQQ({"": (rows[::-1], "")}))
-    assert not mirror.fetch_page()
-    drain(mirror)
-
-    assert dict(QzoneAuthor.select(QzoneAuthor.uin, QzoneAuthor.bot_id).tuples()) == owners
-
-
 def test_etm_has_a_post_under_its_key_in_its_queue_and_after_a_restart_in_its_message_log(etm, monkeypatch):
     main = FakeBot()
     (record,) = add_bots(main, 2)
