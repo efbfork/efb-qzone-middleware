@@ -206,6 +206,7 @@ class FakeBot:
         answer = {"date": 0, "chat": {"id": CHAT, "type": "supergroup"}, "rich_message": {"blocks": blocks}}
         if endpoint == "editMessageText":
             self.log.append(("edit", api_kwargs["message_id"], rich, files))
+            self.senders[api_kwargs["message_id"]] = self.me.id
             return answer | {"message_id": api_kwargs["message_id"]}
         if self.crash_at == len(self.sends):
             self.manager.kill()
@@ -1260,7 +1261,7 @@ def test_a_persons_posts_arrive_in_order_whichever_bot_sends_them(etm, monkeypat
 
     for bot in (main, other):
         bot.do_api_request = slowly(bot, bot.do_api_request)
-    mirror, handed = start(etm, main, FakeQQ({"": (rows[::-1], "")}), saved=server.saved), []
+    mirror, handed = start(etm, main, qq := FakeQQ({"": (rows[::-1], "")}), saved=server.saved), []
     take = etm.manager._enqueue_requests
 
     def enqueue(requests, db_log_context):
@@ -1278,6 +1279,11 @@ def test_a_persons_posts_arrive_in_order_whichever_bot_sends_them(etm, monkeypat
     arrived = [("p1", 1), ("p3", 1), ("p4", 2), ("p7", 2), ("p8", 2), ("p9", 2)]  # ETM stays with the other bot
     assert [entry for entry in sent_by(main) if entry[0] not in ("p2", "p6")] == arrived
     assert queued(etm.manager) == [("p5", True)] and floods == {main: [], other: []}
+
+    etm.manager._enqueue_requests = take
+    qq.pages[""] = ([row("p10", 11, "新昵称", 10, "说说")], "")
+    drain(mirror)
+    assert sent_by(main)[-1] == ("p10", 2) and main.senders[1] == 1  # the main bot has edited the first message
 
 
 def test_posts_that_wait_together_stay_messages_of_their_own(etm, monkeypatch):
