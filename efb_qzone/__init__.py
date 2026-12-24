@@ -1,7 +1,7 @@
 """EFB middleware that mirrors the QQ Zone friend feed into a Telegram forum group, one topic per poster.
 
 It runs inside the EFB process next to EFB Telegram Master (ETM) and the QQ plugin: it reads the feed through the QQ
-client's ``get_qzone_feeds`` action, keeps every row in ETM's database, and posts through ETM's bots.
+client's ``get_qzone_feeds`` action, keeps every row in ETM's database, and hands the posts over to ETM to send.
 """
 
 from __future__ import annotations
@@ -39,8 +39,8 @@ class QzoneMirrorMiddleware(Middleware):
         if config.get("saved_url"):
             saved = Saved(config["saved_url"], config.get("saved_user"), config.get("saved_password_file"))
         self.mirror = Mirror(int(config["chat"]), int(config.get("poll_interval", 600)), saved=saved)
-        # EFB does not tell middlewares that it stops, only channels, the master first. ETM then waits a few seconds
-        # for its bots' calls: too short for the upload of a video, which it would send again after the restart.
+        # EFB does not tell middlewares that it stops, only channels, the master first. A post that ETM has but that is
+        # not marked yet would be sent again after the restart.
         stop_master = coordinator.master.stop_polling
 
         def stop_polling() -> None:

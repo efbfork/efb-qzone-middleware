@@ -16,9 +16,9 @@ class QzonePost(BaseModel):
     uin = BigIntegerField()  # the poster
     time = BigIntegerField()  # comm.time, Unix seconds
     raw = TextField()  # the row's JSON
-    message_id = BigIntegerField(null=True)  # the Telegram message, once sent
-    error = TextField(null=True)  # why Telegram refused it; once sent, why its message was not edited to show its time
-    dated = BooleanField(null=True)  # the message starts with the post's time; None: not sent, or by an older version
+    message_id = BigIntegerField(null=True)  # 0 once ETM has the post; ETM's message log has the message's ID
+    error = TextField(null=True)  # why it was left out
+    dated = BooleanField(null=True)  # the message starts with the post's time; None: not sent
 
     class Meta:
         table_name = "qzone_post"
@@ -31,7 +31,7 @@ class QzoneAuthor(BaseModel):
     name = TextField()  # the topic name last set
     refused = TextField(null=True)  # the nickname Telegram does not take as a topic name, so that name is the QQ number
     thread_id = BigIntegerField()
-    intro_id = BigIntegerField(null=True)  # the pinned first message
+    intro_id = BigIntegerField(null=True)  # the pinned first message; 0 if it is not known whether it arrived
     pinned = BooleanField(default=False)  # Telegram answered the pin of the first message (pinned, or refused)
     bot_id = BigIntegerField(null=True)  # the bot that sends their posts; None: chosen when their next post is sent
 

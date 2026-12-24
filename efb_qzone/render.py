@@ -33,13 +33,13 @@ class Media:
     gif: bool = False  # the feed marks the picture as a GIF; some GIFs have no mark
 
 
-def text_html(text: str, faces: dict, plain: bool) -> str:
+def text_html(text: str, faces: dict) -> str:
     """Escape ``text`` and turn its faces and @-mentions into emoji and bold names."""
     out, position = [], 0
     for match in TOKEN_RE.finditer(text):
         out.append(escape(text[position : match.start()]))
         if match["code"]:
-            out.append(face_html(match["code"], faces, plain))
+            out.append(face_html(match["code"], faces))
         else:  # a full-width ＠, so that Telegram does not take the name for a Telegram username
             out.append(f"<b>＠{escape(match['nick'])}</b>")
         position = match.end()
@@ -47,8 +47,8 @@ def text_html(text: str, faces: dict, plain: bool) -> str:
     return "".join(out).replace("\n", "<br/>")
 
 
-def face_html(code: str, faces: dict, plain: bool) -> str:
-    """The bridge's custom emoji for a QQ face, else its emoji or name; ``plain`` leaves out custom emoji."""
+def face_html(code: str, faces: dict) -> str:
+    """The bridge's custom emoji for a QQ face, else its emoji or name."""
     face, name = FACES.get(code, (None, "[表情]"))
     if face is None:
         return name
@@ -57,8 +57,6 @@ def face_html(code: str, faces: dict, plain: bool) -> str:
     custom = faces.get(int(face))
     if custom is None:
         return escape(name)
-    if plain:
-        return custom["emoji"]
     return f'<tg-emoji emoji-id="{escape(custom["custom_emoji_id"])}">{custom["emoji"]}</tg-emoji>'
 
 
@@ -119,13 +117,12 @@ def render(
     faces: dict,
     dated: bool = False,
     dropped: frozenset[str] = frozenset(),
-    plain: bool = False,
     stills: frozenset[str] = frozenset(),
     documents: frozenset[str] = frozenset(),
 ):
     """The HTML and its media, in the order of their places in it, for one feed row; ``dated`` starts it with the post's
-    time, ``dropped`` media show as a note, ``plain`` drops custom emoji, videos in ``stills`` show as their still
-    picture, pictures in ``documents`` as files."""
+    time, ``dropped`` media show as a note, videos in ``stills`` show as their still picture, pictures in ``documents``
+    as files."""
     blocks: list[str] = []
     media: list[Media] = []
 
@@ -137,7 +134,7 @@ def render(
     if remark := (post.get("remark") or {}).get("remark"):  # album uploads: "上传了1张照片到相册《…》"
         blocks.append(f"<p><i>{escape(remark)}</i></p>")
     if text := (post.get("summary") or {}).get("summary"):
-        blocks.append(f"<p>{text_html(text, faces, plain)}</p>")
+        blocks.append(f"<p>{text_html(text, faces)}</p>")
     if card := post.get("cell_left_thumb"):  # a shared link or mini-app card
         title, url = escape(card.get("title") or ""), card.get("actionturl")
         if title:
@@ -161,7 +158,7 @@ def render(
         if quote.strip() in STAND_INS:
             body = f"<i>QQ 没有提供原动态的内容</i>{link_html(comm.get('orglikekey'))}"
         elif quote.strip():
-            body = text_html(quote, faces, plain)
+            body = text_html(quote, faces)
         else:  # Telegram refuses a quote without text
             kinds = {item.kind for item in items}
             body = "[图片]" if "photo" in kinds else "[视频]" if kinds else "[原动态没有可以显示的内容]"
