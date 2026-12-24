@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 
+from efb_telegram_master.outbound import RICH_MEDIA_SLOT
+
 # Qzone face code -> [QQ face id, or the emoji itself, and the face's name], from koishijs/QFace.
 FACES: dict[str, list[str]] = json.loads(Path(__file__).with_name("qzone_faces.json").read_text("utf-8"))
 TOKEN_RE = re.compile(r"\[em\]e(?P<code>\d+)\[/em\]|@\{uin:\d+,nick:(?P<nick>[^}]*)\}")
@@ -22,27 +24,21 @@ STAND_INS = {"功能内测中，内容暂不支持查看。", "抱歉，此转�
 
 @dataclass(frozen=True)
 class Media:
-    id: str  # names the media in the HTML and in the request
+    id: str  # its place in the post, which also names its saved file
     kind: str  # "photo" or "video"
     url: str
     size: tuple[int, int] = (0, 0)  # width and height, of a video those of its cover; 0 when the feed has none
     still: bool = False  # a video from among the pictures: the feed also has a still picture of it
     duration: int = 0  # a video's length in seconds; 0 when the feed does not know it
-    gif: bool = False  # the feed marks the picture as a GIF; some GIFs have no mark
-
-    def tag(self) -> str:
-        if self.kind == "photo":
-            return f'<img src="tg://photo?id={self.id}"/>'
-        return f'<video src="tg://video?id={self.id}"></video>'
 
 
-def text_html(text: str, faces: dict, plain: bool) -> str:
+def text_html(text: str, faces: dict) -> str:
     """Escape ``text`` and turn its faces and @-mentions into emoji and bold names."""
     out, position = [], 0
     for match in TOKEN_RE.finditer(text):
         out.append(escape(text[position : match.start()]))
         if match["code"]:
-            out.append(face_html(match["code"], faces, plain))
+            out.append(face_html(match["code"], faces))
         else:  # a full-width ＠, so that Telegram does not take the name for a Telegram username
             out.append(f"<b>＠{escape(match['nick'])}</b>")
         position = match.end()
@@ -50,8 +46,8 @@ def text_html(text: str, faces: dict, plain: bool) -> str:
     return "".join(out).replace("\n", "<br/>")
 
 
-def face_html(code: str, faces: dict, plain: bool) -> str:
-    """The bridge's custom emoji for a QQ face, else its emoji or name; ``plain`` leaves out custom emoji."""
+def face_html(code: str, faces: dict) -> str:
+    """The bridge's custom emoji for a QQ face, else its emoji or name."""
     face, name = FACES.get(code, (None, "[表情]"))
     if face is None:
         return name
@@ -60,8 +56,6 @@ def face_html(code: str, faces: dict, plain: bool) -> str:
     custom = faces.get(int(face))
     if custom is None:
         return escape(name)
-    if plain:
-        return custom["emoji"]
     return f'<tg-emoji emoji-id="{escape(custom["custom_emoji_id"])}">{custom["emoji"]}</tg-emoji>'
 
 
@@ -84,21 +78,22 @@ def photos(picdata, prefix: str, stills: frozenset[str]) -> list[Media]:
         full = sizes.get("1") or sizes.get("0") or {}  # "1" is full size on m.qpic.cn
         if url := full.get("url"):
             size = (full.get("width") or 0, full.get("height") or 0)
-            item = Media(f"{prefix}{len(items)}", "photo", url, size, gif=photo.get("type") == 2)
+            item = Media(f"{prefix}{len(items)}", "photo", url, size)
             video = [] if item.id in stills else videos(item.id, photo.get("videodata"), still=True)
             items += video or [item]
     return items
 
 
-def media_html(items: list[Media], dropped: frozenset[str], documents: frozenset[str]) -> str:
-    shown = [item for item in items if item.id not in dropped]
-    group = [item.tag() for item in shown if item.id not in documents]
-    html = group[0] if len(group) == 1 else f"<tg-collage>{''.join(group)}</tg-collage>" if group else ""
-    for item in shown:  # below the group: Telegram Desktop and iOS do not show a document inside one
-        if item.id in documents:
-            html += f'<tg-document src="tg://document?id={item.id}"></tg-document>'
-    lost = len(items) - len(shown)
-    return html + (f"<p><i>[{lost} 个图片或视频无法加载]</i></p>" if lost else "")
+def shown(items: list[Media], dropped: frozenset[str], documents: frozenset[str]) -> list[Media]:
+    """The items without those in ``dropped``. Those in ``documents`` come last: Telegram Desktop and iOS do not show a
+    document among pictures."""
+    return sorted((item for item in items if item.id not in dropped), key=lambda item: item.id in documents)
+
+
+def media_html(items: list[Media], dropped: frozenset[str]) -> str:
+    """A place for each item that is shown, into which ETM puts the files in their order, and a note for the others."""
+    lost = sum(item.id in dropped for item in items)
+    return RICH_MEDIA_SLOT * (len(items) - lost) + (f"<p><i>[{lost} 个图片或视频无法加载]</i></p>" if lost else "")
 
 
 def link_html(key: str | None) -> str:
@@ -121,25 +116,24 @@ def render(
     faces: dict,
     dated: bool = False,
     dropped: frozenset[str] = frozenset(),
-    plain: bool = False,
     stills: frozenset[str] = frozenset(),
     documents: frozenset[str] = frozenset(),
 ):
-    """The HTML and its media for one feed row; ``dated`` starts it with the post's time, ``dropped`` media show as a
-    note, ``plain`` drops custom emoji, videos in ``stills`` show as their still picture, pictures in ``documents`` as
-    files."""
+    """The HTML and its media, in the order of their places in it, for one feed row; ``dated`` starts it with the post's
+    time, ``dropped`` media show as a note, videos in ``stills`` show as their still picture, pictures in ``documents``
+    as files."""
     blocks: list[str] = []
     media: list[Media] = []
 
     def add_media(items: list[Media]) -> None:
-        media.extend(items)
-        blocks.append(media_html(items, dropped, documents))
+        media.extend(shown(items, dropped, documents))
+        blocks.append(media_html(items, dropped))
 
     comm = post.get("comm") or {}
     if remark := (post.get("remark") or {}).get("remark"):  # album uploads: "上传了1张照片到相册《…》"
         blocks.append(f"<p><i>{escape(remark)}</i></p>")
     if text := (post.get("summary") or {}).get("summary"):
-        blocks.append(f"<p>{text_html(text, faces, plain)}</p>")
+        blocks.append(f"<p>{text_html(text, faces)}</p>")
     if card := post.get("cell_left_thumb"):  # a shared link or mini-app card
         title, url = escape(card.get("title") or ""), card.get("actionturl")
         if title:
@@ -158,17 +152,17 @@ def render(
             author = f"QQ {match[1]}"  # the original is not shown in the feed; only its author's number is
         cite = f"<cite>{escape(author)}</cite>" if author else ""
         tag = "blockquote expandable" if len(quote) > LONG_QUOTE else "blockquote"
-        shown = videos("ov0", original.get("cell_video"))
-        shown += photos((original.get("cell_pic") or {}).get("picdata"), "o", stills)
+        items = videos("ov0", original.get("cell_video"))
+        items += photos((original.get("cell_pic") or {}).get("picdata"), "o", stills)
         if quote.strip() in STAND_INS:
             body = f"<i>QQ 没有提供原动态的内容</i>{link_html(comm.get('orglikekey'))}"
         elif quote.strip():
-            body = text_html(quote, faces, plain)
+            body = text_html(quote, faces)
         else:  # Telegram refuses a quote without text
-            kinds = {item.kind for item in shown}
+            kinds = {item.kind for item in items}
             body = "[图片]" if "photo" in kinds else "[视频]" if kinds else "[原动态没有可以显示的内容]"
         blocks.append(f"<{tag}>{body}{cite}</blockquote>")
-        add_media(shown)
+        add_media(items)
         blocks.append(more_html(original.get("cell_pic"), comm.get("orglikekey")))
 
     html = "".join(blocks) or "<p><i>[这条动态没有可以显示的内容]</i></p>"
@@ -183,8 +177,8 @@ def render_intro(
     name: str,
     link: tuple[str, str] | None,
     dropped: frozenset[str] = frozenset(),
-    plain: bool = False,
     documents: frozenset[str] = frozenset(),
+    **_,  # what else render() takes changes nothing here
 ):
     """The first, pinned message of a poster's topic: avatar, nickname, QQ number and where the chat with them is."""
     avatar = Media("a0", "photo", f"https://q1.qlogo.cn/g?b=qq&nk={uin}&s=640")
@@ -192,4 +186,5 @@ def render_intro(
         chat = f'<p>和 TA 的聊天：<a href="{escape(link[0])}">{escape(link[1])}</a></p>'
     else:
         chat = "<p>没有找到和 TA 的聊天。</p>"
-    return f"{media_html([avatar], dropped, documents)}<h3>{escape(name)}</h3><p>QQ：{uin}</p>{chat}", [avatar]
+    html = f"{media_html([avatar], dropped)}<h3>{escape(name)}</h3><p>QQ：{uin}</p>{chat}"
+    return html, shown([avatar], dropped, documents)

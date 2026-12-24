@@ -7,99 +7,80 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   `poll_interval` seconds. Pages are read 10 seconds apart.
 - Stores every post (its raw JSON plus key, poster and time) in three tables in ETM's database, through ETM's own
   database connection. Where reading stopped is saved with each page, so a restart carries on from there.
-- After the first full read, it posts the stored posts oldest first, and it waits while a read is under way, so that
-  posts found on a later page do not come after newer ones. Each post is one Telegram rich message: text,
+- After the first full read, it hands the stored posts over to ETM, oldest first. It waits while a read is under way, so
+  that posts found on a later page do not come after newer ones. Each post is one Telegram rich message: text,
   QQ faces (as the custom emoji the QQ plugin uses, or as emoji or `/name`), pictures and videos, shared links, and
   reposts shown as a quote with the original poster's name, followed by the original's pictures or video. A post with
   more pictures than the 9 the feed carries says so and links to the post in QQ Zone, or to the album if it is an
   album upload. For some originals QQ gives only a notice that they cannot be viewed; the quote then says that QQ did
   not provide the content and links to the original.
-- Posts go out through ETM's main bot and all its auxiliary bots that are enabled and in the group, side by side. Each
-  bot starts its messages 4 seconds apart. Each poster keeps one bot, so that their posts stay in order: at their next
-  post they get the bot whose posters have the fewest posts. ETM sends most of its GIFs with the main bot and the first
-  auxiliary bot in the order of their IDs as text. A poster with a picture that the feed marks as a GIF gets one of the
-  other bots, if there are at least two. A bot sends its posters' oldest post among the 100 oldest that wait, so the
-  topics stay close to each other in time. When a bot is disabled or no longer in the group, the main bot sends for its
-  posters until it is back. While ETM is still asking Telegram whether a bot is in the group, the posts of its posters
-  wait. Topics, their first messages, pins and edits are left to the main bot, except in a new topic that Telegram does
-  not know for it (see below). When Telegram refuses a bot for sending too fast, the log says which one, by its Telegram
-  ID, and how long the plugin waits.
-- A post sent more than an hour after it was posted starts with its time in Beijing time (`YYYY-MM-DD HH:MM:SS`,
-  monospace). Messages of the first full read's posts sent by a version without this line are edited to add it, one
-  every 4 seconds while the main bot has no post to send, because none is left for it or because a read is under way.
-  For an edit the plugin downloads the pictures and videos, checks them and uploads them, so that Telegram never
-  fetches something else in their place. The message is left as it is when QQ does not give one of them, answers with
-  another type of file, or gives a picture of another size than the feed says (compared only for signed `m.qpic.cn`
-  links, where the feed's size is exact).
+- The plugin puts each post into ETM's queue, marks it as handed over and goes on with the next one. It does not wait
+  for Telegram's answer. ETM sends the posts of a topic one after the other in this order, keeps to Telegram's limits,
+  tries again when there is no connection, and sends what still waits after a restart. Only after three failed tries in
+  a row may the next post go first. The topics are sent side by side, so posts of different posters can arrive in
+  another order.
+- ETM chooses the bot for each post: the auxiliary bot that sent the poster's last one, else the main bot, else another
+  auxiliary bot. It passes over a bot that is disabled, not in the group, or told by Telegram to wait. Topics, their
+  first messages, pins and edits are left to the main bot.
+- ETM records each post in its message log, under the chat `qzone.mirror <QQ number>` and the post's key. The ID of the
+  Telegram message is only there.
+- A post handed over more than an hour after it was posted starts with its time in Beijing time (`YYYY-MM-DD HH:MM:SS`,
+  monospace).
 - Each poster gets a topic, created with their first post. Its name is their nickname, or their QQ number if Telegram
-  refuses the nickname (for example one of invisible characters). The topic's first message is pinned. It shows their
-  avatar, nickname, QQ number and a link to the bridged chat with them (for a linked group without topics, to their
-  newest message there), or says that there is none. When the nickname changes, the topic is renamed and its first
-  message edited to match.
-- If Telegram cannot fetch a picture or video from QQ, the plugin downloads it and uploads it instead. A file that
-  cannot be downloaded is left out, with a note in the message and a warning in the log. If Telegram still refuses the
-  message, it is sent as text only.
+  refuses the nickname (for example one of invisible characters). The topic's first message is sent 10 seconds later, as
+  Telegram may refuse a message in a topic that it has just made, and is pinned. It shows their avatar, nickname, QQ
+  number and a link to the bridged chat with them (for a linked group without topics, to their newest message there), or
+  says that there is none. When the nickname changes, the topic is renamed and its first message edited to match. No
+  post is handed over until Telegram has answered to a new topic, its first message, its pin or its new name.
+- The plugin downloads the pictures and videos and uploads them; Telegram gets no links to QQ. A file that cannot be
+  downloaded, or that is too large together with the others, is left out, with a note in the message and a warning in
+  the log. A file that Telegram refuses is left out by ETM, and only ETM's log says so.
 - QQ's links to videos expire 6 hours after the feed is read. Pictures and videos can be saved in a folder on a WebDAV
-  server (`saved_url`, see [Configure](#configure)). A saved file is uploaded instead of using its link, for new messages
-  and for edits. If the server has the folder but not the file (404), the link is used. If the folder is missing too, for
-  example because the server's disk is not mounted, the post waits and is tried again a minute later, for as long as
-  that lasts. The same goes for a server that does not answer, or answers with another error.
+  server (`saved_url`, see [Configure](#configure)). A saved file is used instead of the one from its link. If the
+  server has the folder but not the file (404), the link is used. If the folder is missing too, for example because the
+  server's disk is not mounted, the post waits and is tried again a minute later, for as long as that lasts. The same
+  goes for a server that does not answer, or answers with another error.
 - A saved file is `<first two characters of the name>/<name>` in that folder. Its name is
   `<SHA-256 of the post's key, in hexadecimal>-<place>`, with the ending `.jpg` for a picture of any type and `.mp4` for
   a video. The place is `v0` for the post's own video, `p0`, `p1` and so on for its pictures in the feed's order, `c0`
   for the picture of a shared link, and `ov0`, `o0`, `o1` and so on for the same in the original it reposts. The plugin
   does not save files there itself.
-- If Telegram refuses the saved files, their links are tried once before the message is sent as text only. One message
-  can upload 2000 MB if ETM sends through a local Bot API server (its flag `local_tdlib_api`), else 50 MB.
+- One message can upload 2000 MB if ETM sends through a local Bot API server (its flag `local_tdlib_api`), else 50 MB.
 - Telegram takes an uploaded picture only up to 10 MB, up to 10000 pixels in width and height together, and up to 20
   times as long as wide. A picture or GIF over one of these limits is uploaded as a document, which the message shows
   below its other pictures.
-- A saved GIF with more than one frame is sent as an animation, so that it moves in Telegram too. Telegram takes no GIF
-  under 10 KB as an animation in such a message, and at most 10 uploaded GIFs from a bot in 5 minutes, over all its
-  chats. So a smaller GIF, and any after the tenth in a message, is sent as a still picture. When Telegram refuses a
-  new message as invalid, it is sent again with its GIFs as still pictures. An edit of a post's message that Telegram
-  refuses as invalid is not sent again: the message stays as it is, with the reason in `error`.
-- To leave some of these GIFs to ETM's own messages, a bot sends a post with moving GIFs only if they and those it sent
-  for the plugin in the last 5 minutes are at most 3. A post with more than 3 goes out when the bot sent none in that
-  time. A bot that sent 5 or more GIFs in that time, those for ETM included, sends no post with moving GIFs either. The
-  plugin counts ETM's GIFs in ETM's message log; of a message into which ETM merged several, it counts at most one.
-  While a post waits for this, the other posts of the same bot wait too, and the other bots go on.
-- An uploaded video is sent with its length and the width and height of its cover, as far as the feed has them.
+- A GIF with more than one frame is sent as an animation, so that it moves in Telegram too. Telegram takes no GIF under
+  10 KB as an animation in such a message, and at most 10 uploaded GIFs from a bot in 5 minutes, over all its chats. So
+  a smaller GIF, and any after the tenth in a message, is sent as a still picture.
+- A video is sent with its length and the width and height of its cover, as far as the feed has them.
   Without them Telegram shows large videos as a square.
-- For each message the plugin copies the saved files, 4 at a time, to unnamed temporary files, which are gone when it is
-  sent, and also when EFB stops or is killed. Where `/tmp` is in memory they take memory, so only one message with
-  videos is copied and sent at a time, whichever bot sends it. What the plugin downloads from QQ it keeps in memory, up
-  to 50 MB a file.
+- For each message the plugin copies the saved files, 4 at a time, to unnamed temporary files, which are gone when ETM
+  has its own copy, and also when EFB stops or is killed. Where `/tmp` is in memory they take memory. What the plugin
+  downloads from QQ it keeps in memory, up to 50 MB a file. ETM keeps its copy on the disk until the message is sent, so
+  the disk needs room for the files of all posts that wait, for example after the first full read.
 - A picture that holds a video is sent as that video, from the saved file or else downloaded from its link. If neither
   works, its still picture is sent, which can be saved under the same place.
-- A post that Telegram refuses, or whose topic or topic's first message it refuses, is left out with the reason in
-  `error`, and the next post is sent. When a post fails in another way, for example because a large upload takes too
-  long, it is tried again a minute later, or 5 minutes later if it has 2 or more moving GIFs, as Telegram may have
-  counted them. The plugin first makes a small call to Telegram (the group shows the bot as typing). If that fails as
-  well, there is an outage: the post waits for its end, however long it takes. If it works, the try counts: after 3 of
-  them the post is sent without its saved videos and with its GIFs as still pictures, then as text only, and if that
-  fails too it is left out.
-- Telegram may not know a topic yet some seconds after making it, and refuse a message there with `message thread not
-  found`. So the plugin sends nothing into a topic in its first 10 seconds. If a message is refused in this way all the
-  same, and the topic was made less than 10 minutes ago, or still has no first message or no post, the poster's posts
-  wait and are tried again a minute later. The log has a warning for each such try. The posts of the others go on.
-  A bot refused in this way may be refused in that topic for as long as the Bot API server runs, while another bot is
-  not. So if the refused bot has sent nothing there yet, the poster gets another bot for good, chosen as above, and each
-  bot gets its try. If the main bot is the one refused, the poster's bot also sends the topic's first message, which
-  then stays without a pin, as the main bot cannot pin it. Once all bots were refused and 10 minutes are over since
-  the first such answer, the posts are left out, as for any other refusal. After a restart of EFB all this starts again.
-- When EFB stops, the plugin starts no more calls to Telegram and waits for those under way, so that their results are
-  saved before ETM shuts down and no message is sent again after the restart. That is a matter of seconds, or at
-  most 5 minutes if Telegram or the server of saved files does not answer; the stop time limit of EFB's service
-  (`TimeoutStopSec` in systemd) should allow for it.
+- A post that Telegram refuses is held by ETM with its files and Telegram's reason, and the later posts go on. ETM's
+  `docs/delivery-recovery.md` says how to look at held messages. If Telegram's answer to a post is lost, ETM sends it
+  once more, so it may come twice. If the second answer is lost too, ETM holds it.
+- A post that the plugin cannot turn into a message, or whose topic or topic's first message Telegram refuses, is left
+  out with the reason in `error` and a warning in the log. When a post fails in another way, for example because the
+  server of saved files does not answer or ETM's disk is full, it is tried again a minute later, and the later posts
+  wait for it.
+- If the answer to a topic's first message is lost twice, the posts go on, and that message stays without a pin and is
+  not edited.
+- When EFB stops, the plugin finishes the post under way: it is in ETM's queue and marked, and its new topic has its
+  first message. That is a matter of seconds, or at most 5 minutes if Telegram does not answer; the stop time limit of
+  EFB's service (`TimeoutStopSec` in systemd) should allow for it. If EFB is killed just between handing over a post and
+  marking it, the post is sent twice.
 - Every message the plugin bridges passes through unchanged.
 
 ## Requirements
 
 - Python 3.10 or newer, ehforwarderbot 2.1.1 or newer.
-- ETM from the [Ovler-Young fork](https://github.com/Ovler-Young/efb-telegram-master), branch `dev`. The plugin
-  uses ETM's database models and connection handling and posts through ETM's bots, so the ETM release on PyPI does
-  not work.
+- ETM from the [Ovler-Young fork](https://github.com/Ovler-Young/efb-telegram-master), branch `dev`, in a version whose
+  queue sends a text with one file as a rich message (end of December 2026 or newer). The plugin uses ETM's database
+  models, connection handling and queue, so the ETM release on PyPI does not work.
 - The QQ plugin (`milkice.qq`), connected to a go-cqhttp build that has the `get_qzone_feeds` action
   ([Ovler-Young/go-cqhttp](https://github.com/Ovler-Young/go-cqhttp), `09eba08` or newer).
 - A Telegram forum group in which ETM's main bot is an admin that can manage topics and pin messages. Auxiliary bots
@@ -159,28 +140,23 @@ database.
 
 | Table | Holds |
 |---|---|
-| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id` once it is posted, `error` if it was left out or its message was not edited to show its time, `dated`: whether its message starts with its time (empty for messages sent by a version without this column) |
-| `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `refused`: the nickname Telegram refused as the name, `intro_id`, the pinned first message, `pinned` once Telegram has answered the pin, and `bot_id`, the Telegram ID of the bot that sends their posts (empty until their next post) |
+| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id`: 0 once ETM has it (older versions put the ID of the message here), `error`: why it was left out (a post with any text here is not handed over), `dated`: whether its message starts with its time |
+| `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `refused`: the nickname Telegram refused as the name, `intro_id`, the pinned first message (0 if it is not known whether it arrived), and `pinned` once Telegram has answered the pin |
 | `qzone_fetch` | One row: the saved `cursor` and `stop_at` of the read under way, and `backfilled` once the first full read is done |
 
-The plugin creates the tables on start if they are missing (and adds the columns `dated`, `refused` and `bot_id` to
-older ones), and sends again the posts Telegram refused as empty (`error` is `Rich_message_content_required`). With EFB
-stopped you can:
+The plugin creates the tables on start if they are missing (and adds the columns `dated` and `refused` to older ones).
+With EFB stopped you can:
 
-- send again the posts that were left out: `UPDATE qzone_post SET error = NULL WHERE message_id IS NULL;`
+- send the posts that were left out: `UPDATE qzone_post SET error = NULL WHERE message_id IS NULL;`
 - end the first full read where it is: `UPDATE qzone_fetch SET backfilled = TRUE, cursor = NULL, stop_at = NULL;`
 - move a poster to a new topic (for example after deleting theirs): `DELETE FROM qzone_author WHERE uin = <QQ number>;`
+  Posts that ETM has already keep the old topic.
 
-To give a poster another bot, set `bot_id`; EFB can keep running. A post under way is still sent by the old bot, and the
-next one by the new bot once that is done. If the ID is not one of ETM's bots, the main bot sends. To spread all posters
-over the bots anew: `UPDATE qzone_author SET bot_id = NULL;`
-
-To count the messages that were not edited to show their time, by reason:
-`SELECT error, COUNT(*) FROM qzone_post WHERE message_id IS NOT NULL AND error IS NOT NULL GROUP BY error;`
+A post whose `message_id` is emptied is sent again, also if its message is there or it still waits in ETM's queue.
 
 ## Tests
 
-The tests build ETM's real tables in SQLite and fake only the QQ client and the Telegram bot.
+The tests run ETM's real queue and tables on SQLite and fake only the QQ client and Telegram.
 
 ```bash
 uv venv -p 3.10 && uv pip install ehforwarderbot \
