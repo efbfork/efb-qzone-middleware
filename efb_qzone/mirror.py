@@ -354,18 +354,18 @@ class Mirror:
         return True
 
     def choose_bot(self, author: QzoneAuthor) -> int | None:
-        """The bot that sends for the poster; None while ETM is still asking Telegram which bots are in the group.
+        """The bot that sends for the poster. None: one is still to be chosen, once ETM knows which are in the group.
 
-        A poster keeps their bot. One without a bot gets the one whose posters have the fewest posts; for a poster with
-        GIFs, the two bots that ETM tries first for its own messages are left out if there are at least two others.
-        While a bot is disabled, not in the group, or not in ETM's configuration, the main bot sends for its posters.
+        A poster keeps their bot; whether it can send is for ETM to find out. One without a bot gets the one whose
+        posters have the fewest posts; for a poster with GIFs, the two bots that ETM tries first for its own messages
+        are left out if there are at least two others.
         """
+        if author.bot_id is not None:
+            return author.bot_id
         pool = self.bot_manager.bot_pool
         usable = {self.main: True} | {
             bot.bot_id: not bot.disabled and bot.check_membership_tri(self.chat) for bot in (pool.bots if pool else [])
         }
-        if author.bot_id is not None:
-            return {True: author.bot_id, False: self.main, None: None}[usable.get(author.bot_id, False)]
         if None in usable.values():
             return None
         free = [bot_id for bot_id in usable if usable[bot_id]]

@@ -867,7 +867,8 @@ def test_saved_files_are_sent_in_place_of_those_from_the_links(etm, monkeypatch,
         row("v1", 10001, "昵称A", 1, "一张已保存", 2),
         row("v2", 10001, "昵称A", 2, "两个视频", video=video, original=original, cell_left_thumb=card),
     ]
-    answer_downloads(monkeypatch, {picture(1)["photourl"]["1"]["url"]: ("image/jpeg", b"linked", 6)})
+    links = [picture(number)["photourl"]["1"]["url"] for number in (0, 1)]  # p0 is saved too
+    answer_downloads(monkeypatch, dict.fromkeys(links, ("image/jpeg", b"linked", 6)))
     for number, name in ((0, "p0.jpg"), (1, "v0.mp4"), (1, "ov0.mp4"), (1, "c0.jpg"), (1, "o0.jpg")):
         saved(server.folder, rows[number], name).write_bytes(name.encode())
     bot = FakeBot()
@@ -1101,7 +1102,13 @@ def test_efb_stops_after_the_step_under_way_is_saved(etm, monkeypatch, tmp_path,
         etm.manager._enqueue_requests = enqueue
     else:  # Telegram has it, but its answer is not here yet
         under_way, go_on = hold(bot)
-    master = Mock(spec=MasterChannel, bot_manager=etm.manager, stop_polling=etm.manager.stop)
+    marks = []
+
+    def stop_etm():
+        marks.extend(post.message_id for post in QzonePost.select().order_by(QzonePost.time))
+        etm.manager.stop()
+
+    master = Mock(spec=MasterChannel, bot_manager=etm.manager, stop_polling=stop_etm)
     monkeypatch.setattr(coordinator, "master", master, raising=False)
     monkeypatch.setattr(coordinator, "slaves", {"milkice.qq": SimpleNamespace(QQClient=qq)})
     monkeypatch.setattr(efb, "exit_event", threading.Event())
@@ -1123,6 +1130,7 @@ def test_efb_stops_after_the_step_under_way_is_saved(etm, monkeypatch, tmp_path,
     efb.stop_gracefully()  # on SIGTERM
     assert monotonic() - begin < 2
     go_on.set()
+    assert marks == [None if step == "no answer" else 0, None]  # when ETM is stopped
 
     drain(start(etm, bot, qq))  # after the restart
     assert sent_texts(bot) == ["A 的第一条", "A 的第二条"]
@@ -1165,7 +1173,9 @@ def test_each_person_has_one_bot_also_after_a_restart(etm, monkeypatch):
     rows = [*posts(11, 1, 5, 6, 7, 11, 12), *posts(12, 2, 8, 10), *posts(13, 3, 9), *posts(14, 4)]
     qq = FakeQQ({"": (rows, "")})
     main = FakeBot()
-    records = add_bots(main, 2, 3)
+    records = add_bots(main, 2, 3, 4, 5)
+    records[2].update_membership(CHAT, False)
+    records[3].disabled = True
     person(11)  # the topics of the others are made with their first posts
     mirror = start(etm, main, qq)
     records[1]._membership_cache.clear()
@@ -1208,30 +1218,10 @@ def test_people_with_gifs_get_none_of_the_two_bots_that_etm_uses_most_if_there_a
     assert dict(QzoneAuthor.select(QzoneAuthor.uin, QzoneAuthor.bot_id).tuples()) == owners
 
 
-@pytest.mark.parametrize("gone", ["disabled", "not a member"])
-def test_the_main_bot_sends_for_a_bot_that_is_gone_until_it_is_back(etm, gone):
-    main = FakeBot()
-    (record,) = add_bots(main, 2)
-    person(11, 2)
-    mirror = start(etm, main, qq := FakeQQ({"": (posts(11, 1), "")}))
-    record._membership_cache.clear()
-    drain(mirror)
-    assert not sent_by(main)  # it waits until ETM knows whether the bot is there
-    record.update_membership(CHAT, gone != "not a member")
-    record.disabled = gone == "disabled"
-    drain(mirror)
-    assert sent_by(main) == [("p1", 1)] and QzoneAuthor.get_by_id(11).bot_id == 2
-
-    record.disabled = False
-    record.update_membership(CHAT, True)
-    qq.pages = {"": (posts(11, 2, 1), "")}
-    drain(mirror)
-    assert sent_by(main) == [("p1", 1), ("p2", 2)]
-
-
 def test_etm_has_a_post_under_its_key_in_its_queue_and_after_a_restart_in_its_message_log(etm, monkeypatch):
     main = FakeBot()
-    add_bots(main, 2)
+    (record,) = add_bots(main, 2)
+    record.disabled = True  # the post still names the person's bot: whether that can send is for ETM to find out
     person(11, 2)
     mirror = start(etm, main, qq := FakeQQ({"": (posts(11, 1), "")}))
     assert not mirror.fetch_page()
@@ -1243,7 +1233,7 @@ def test_etm_has_a_post_under_its_key_in_its_queue_and_after_a_restart_in_its_me
     with queue._lock:
         rows = queue.connection.execute(f"SELECT {columns} FROM outbound_queue").fetchall()
     assert rows == [(0, "send_message", "qzone.mirror 11", "2")]
-    Manager.paused = False
+    Manager.paused = record.disabled = False
     drain(start(etm, main, qq))  # after a restart ETM sends it, and the plugin does not hand it over again
     (log,) = MsgLog.select().where(MsgLog.slave_origin_uid == "qzone.mirror 11")
     assert (log.slave_message_id, log.master_msg_id) == (post.key, f"{CHAT}.{main.sends[0][2]}")
