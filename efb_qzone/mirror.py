@@ -15,7 +15,7 @@ import time
 import urllib.request
 from base64 import b64encode
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from functools import partial
 from http.client import HTTPResponse
@@ -385,7 +385,11 @@ class Mirror:
         """Whether the feed marks a picture in one of the poster's stored posts as a GIF."""
         posts = QzonePost.select(QzonePost.raw).where(QzonePost.uin == uin).tuples()
         # '"type": 2' is in every post with a marked GIF; most posts do not have it and need not be read
-        return any(item.gif for (raw,) in posts if '"type": 2' in raw for item in render(json.loads(raw), {})[1])
+        for (raw,) in posts:
+            with suppress(Exception):  # a post that cannot be rendered is left out when its turn comes
+                if '"type": 2' in raw and any(item.gif for item in render(json.loads(raw), {})[1]):
+                    return True
+        return False
 
     def topic(self, uin: int, name: str) -> QzoneAuthor:
         """The poster with their topic and its pinned first message, made now if they are missing. When they rename, the

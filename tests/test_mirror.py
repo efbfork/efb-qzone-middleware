@@ -1208,6 +1208,7 @@ def test_people_with_gifs_get_none_of_the_two_bots_that_etm_uses_most_if_there_a
         row("p3", 13, "昵称", 3, "转发", original={"cell_pic": marked}),
         row("p4", 14, "昵称", 4, "说说", vote={"type": 2}),
         row("p5", 11, "昵称", 5, "动图", pic=marked),
+        row("p6", 11, "昵称", 6, summary="not what the feed gives", vote={"type": 2}),  # read before p5
     ]
     main = FakeBot()
     add_bots(main, *bot_ids)  # ETM's order is 200, 30, 4
