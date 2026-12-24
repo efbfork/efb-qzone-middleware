@@ -19,12 +19,9 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   tries again when there is no connection, and sends what still waits after a restart. Only after three failed tries in
   a row may the next post go first. The topics are sent side by side, so posts of different posters can arrive in
   another order.
-- ETM's main bot and all its auxiliary bots that are enabled and in the group send the posts. Each poster keeps one bot:
-  with their first post they get the bot whose posters have the fewest posts. That post waits if ETM is still asking
-  Telegram which bots are in the group. ETM sends most of its GIFs with the main bot and the first auxiliary bot in the
-  order of their IDs as text. A poster with a picture that the feed marks as a GIF gets one of the other bots, if there
-  are at least two. While a poster's bot is disabled or not in the group, ETM sends their posts through another bot.
-  Topics, their first messages, pins and edits are left to the main bot.
+- ETM chooses the bot for each post: the auxiliary bot that sent the poster's last one, else the main bot, else another
+  auxiliary bot. It passes over a bot that is disabled, not in the group, or told by Telegram to wait. Topics, their
+  first messages, pins and edits are left to the main bot.
 - ETM records each post in its message log, under the chat `qzone.mirror <QQ number>` and the post's key. The ID of the
   Telegram message is only there.
 - A post handed over more than an hour after it was posted starts with its time in Beijing time (`YYYY-MM-DD HH:MM:SS`,
@@ -82,8 +79,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
 
 - Python 3.10 or newer, ehforwarderbot 2.1.1 or newer.
 - ETM from the [Ovler-Young fork](https://github.com/Ovler-Young/efb-telegram-master), branch `dev`, in a version whose
-  queue takes rich messages for a named bot (end of December 2026 or newer). The plugin uses ETM's database models,
-  connection handling and queue, so the ETM release on PyPI does not work.
+  queue sends a text with one file as a rich message (end of December 2026 or newer). The plugin uses ETM's database
+  models, connection handling and queue, so the ETM release on PyPI does not work.
 - The QQ plugin (`milkice.qq`), connected to a go-cqhttp build that has the `get_qzone_feeds` action
   ([Ovler-Young/go-cqhttp](https://github.com/Ovler-Young/go-cqhttp), `09eba08` or newer).
 - A Telegram forum group in which ETM's main bot is an admin that can manage topics and pin messages. Auxiliary bots
@@ -144,21 +141,18 @@ database.
 | Table | Holds |
 |---|---|
 | `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id`: 0 once ETM has it (older versions put the ID of the message here), `error`: why it was left out (a post with any text here is not handed over), `dated`: whether its message starts with its time |
-| `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `refused`: the nickname Telegram refused as the name, `intro_id`, the pinned first message (0 if it is not known whether it arrived), `pinned` once Telegram has answered the pin, and `bot_id`, the Telegram ID of the bot that sends their posts (if empty, chosen with their next post) |
+| `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `refused`: the nickname Telegram refused as the name, `intro_id`, the pinned first message (0 if it is not known whether it arrived), and `pinned` once Telegram has answered the pin |
 | `qzone_fetch` | One row: the saved `cursor` and `stop_at` of the read under way, and `backfilled` once the first full read is done |
 
-The plugin creates the tables on start if they are missing (and adds the columns `dated`, `refused` and `bot_id` to
-older ones). With EFB stopped you can:
+The plugin creates the tables on start if they are missing (and adds the columns `dated` and `refused` to older ones).
+With EFB stopped you can:
 
 - send the posts that were left out: `UPDATE qzone_post SET error = NULL WHERE message_id IS NULL;`
 - end the first full read where it is: `UPDATE qzone_fetch SET backfilled = TRUE, cursor = NULL, stop_at = NULL;`
 - move a poster to a new topic (for example after deleting theirs): `DELETE FROM qzone_author WHERE uin = <QQ number>;`
+  Posts that ETM has already keep the old topic.
 
 A post whose `message_id` is emptied is sent again, also if its message is there or it still waits in ETM's queue.
-
-To give a poster another bot, set `bot_id`; EFB can keep running. If the ID is not one of ETM's bots, ETM chooses one
-for each post. To spread all posters over the bots anew: `UPDATE qzone_author SET bot_id = NULL;` Posts that ETM has
-already keep the bot and the topic they were handed over with.
 
 ## Tests
 
