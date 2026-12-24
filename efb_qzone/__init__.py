@@ -39,13 +39,15 @@ class QzoneMirrorMiddleware(Middleware):
         if config.get("saved_url"):
             saved = Saved(config["saved_url"], config.get("saved_user"), config.get("saved_password_file"))
         self.mirror = Mirror(int(config["chat"]), int(config.get("poll_interval", 600)), saved=saved)
-        # EFB does not tell middlewares that it stops, only channels, the master first. ETM then cuts off its bot's
-        # calls; one of the mirror's would leave a message that it does not know of and sends again after the restart.
+        # EFB does not tell middlewares that it stops, only channels, the master first. ETM then waits a few seconds
+        # for its bots' calls: too short for the upload of a video, which it would send again after the restart.
         stop_master = coordinator.master.stop_polling
 
         def stop_polling() -> None:
-            self.mirror.stop()
-            stop_master()
+            try:
+                self.mirror.stop()
+            finally:
+                stop_master()
 
         coordinator.master.stop_polling = stop_polling
         threading.Thread(target=self.mirror.run, name="qzone mirror", daemon=True).start()
