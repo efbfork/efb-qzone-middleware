@@ -337,9 +337,9 @@ class Mirror:
         except BadRequest as error:
             return self.leave_out(post, str(error))
         self.hand_over(author, build, post, message_thread_id=author.thread_id)
-        post.message_id, post.dated = 0, late
+        post.message_id = 0
         with connection_scope(database):
-            post.save(only=[QzonePost.message_id, QzonePost.dated])
+            post.save(only=[QzonePost.message_id])
         return True
 
     @staticmethod

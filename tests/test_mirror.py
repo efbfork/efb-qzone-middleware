@@ -1192,7 +1192,7 @@ def test_etm_has_a_post_under_its_key_in_its_queue_and_after_a_restart_in_its_me
     monkeypatch.setattr(Manager, "paused", True)
     assert mirror.send_next() and queued(etm.manager) == [("p1", False)]
     post = QzonePost.get()
-    assert (post.message_id, post.dated, post.error) == (0, True, None)
+    assert (post.message_id, post.error) == (0, None)
     queue, columns = etm.manager._outbound_queue, "priority, operation, slave_id, required_sender_bot_id"
     with queue._lock:
         rows = queue.connection.execute(f"SELECT {columns} FROM outbound_queue").fetchall()
