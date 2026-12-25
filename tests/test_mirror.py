@@ -776,6 +776,21 @@ def test_a_repost_of_pictures_only_shows_its_author_and_pictures():
     assert render(row("r3", 10001, "昵称A", 60, original=original), FACES)[0] == html
 
 
+def test_a_text_of_only_invisible_signs_counts_as_empty():
+    blank, family = " \u202d \u202d\u200b", "👨\u200d👩\u200d👧"
+    original = {"cell_userinfo": {"user": {"uin": 10002, "nickname": "原作者"}}, "cell_summary": {"summary": blank}}
+    assert render(row("i1", 10001, "昵称A", 60, "转发", original=original), {})[0] == (
+        "<p>转发</p><blockquote>[原动态没有可以显示的内容]<cite>原作者</cite></blockquote>"
+    )
+    original["cell_summary"]["summary"] = family
+    assert render(row("i2", 10001, "昵称A", 60, original=original), {})[0] == (
+        f"<blockquote>{family}<cite>原作者</cite></blockquote>"
+    )
+    assert render(row("i3", 10001, "昵称A", 60, blank), {})[0] == "<p><i>[这条动态没有可以显示的内容]</i></p>"
+    card = {"title": blank, "summary": "简介", "actionturl": "https://m.q.qq.com/a/s/x"}
+    assert render(row("i4", 10001, "昵称A", 60, cell_left_thumb=card), {})[0] == "<p>简介</p>"
+
+
 def test_share_album_and_video_rows():
     card = {"title": "标题<1>", "summary": "1播放", "actionturl": "https://m.q.qq.com/a/s/x", "picdata": picture(0)}
     share = row("s1", 10001, "昵称A", 1, cell_left_thumb=card)

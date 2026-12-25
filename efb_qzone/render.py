@@ -20,6 +20,13 @@ BEIJING = datetime.timezone(datetime.timedelta(hours=8))
 LONG_QUOTE = 300  # characters; a longer original is quoted collapsed
 # The whole text of an original that QQ does not hand out ("in internal testing", "cannot be viewed for now")
 STAND_INS = {"功能内测中，内容暂不支持查看。", "抱歉，此转发动态暂时无法查看。"}
+# A sign that shows. The others are blanks, control signs, what Unicode calls default ignorable, U+2800 and U+FFFC, and
+# the marks U+030A, U+0333 and U+033F, which Telegram takes out of every text like U+2028 to U+202E.
+VISIBLE_RE = re.compile(
+    r"[^\s\x00-\x1f\x7f-\x9f\xad\u030a\u0333\u033f\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f"
+    r"\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufffc\U0001bca0-\U0001bca3"
+    r"\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
+)
 
 
 @dataclass(frozen=True)
@@ -136,7 +143,7 @@ def render(
         blocks.append(f"<p>{text_html(text, faces)}</p>")
     if card := post.get("cell_left_thumb"):  # a shared link or mini-app card
         title, url = escape(card.get("title") or ""), card.get("actionturl")
-        if title:
+        if VISIBLE_RE.search(title):
             blocks.append(f'<h3><a href="{escape(url)}">{title}</a></h3>' if url else f"<h3>{title}</h3>")
         if card.get("summary"):
             blocks.append(f"<p>{escape(card['summary'])}</p>")
@@ -156,7 +163,7 @@ def render(
         items += photos((original.get("cell_pic") or {}).get("picdata"), "o", stills)
         if quote.strip() in STAND_INS:
             body = f"<i>QQ 没有提供原动态的内容</i>{link_html(comm.get('orglikekey'))}"
-        elif quote.strip():
+        elif VISIBLE_RE.search(quote):
             body = text_html(quote, faces)
         else:  # Telegram refuses a quote without text
             kinds = {item.kind for item in items}
@@ -165,7 +172,9 @@ def render(
         add_media(items)
         blocks.append(more_html(original.get("cell_pic"), comm.get("orglikekey")))
 
-    html = "".join(blocks) or "<p><i>[这条动态没有可以显示的内容]</i></p>"
+    html = "".join(blocks)
+    if not media and not VISIBLE_RE.search(re.sub(r"<[^>]*>", "", html)):  # Telegram refuses a message without text
+        html = "<p><i>[这条动态没有可以显示的内容]</i></p>"
     if dated:
         when = datetime.datetime.fromtimestamp(comm["time"], BEIJING)
         html = f"<p><code>{when:%Y-%m-%d %H:%M:%S}</code></p>{html}"
