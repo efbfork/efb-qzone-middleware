@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 from efb_telegram_master.db import BaseModel, database
-from efb_telegram_master.db_runtime import current_schema
 from peewee import AutoField, BigIntegerField, BooleanField, IntegerField, TextField
-from playhouse.migrate import SchemaMigrator, migrate
 
 
 class QzonePost(BaseModel):
@@ -18,7 +16,6 @@ class QzonePost(BaseModel):
     raw = TextField()  # the row's JSON
     message_id = BigIntegerField(null=True)  # 0 once ETM has the post; ETM's message log has the message's ID
     error = TextField(null=True)  # why it was left out
-    dated = BooleanField(null=True)  # the message starts with the post's time; None: not sent
 
     class Meta:
         table_name = "qzone_post"
@@ -52,9 +49,4 @@ class QzoneFetch(BaseModel):
 
 def create_tables() -> None:
     database.create_tables([QzonePost, QzoneAuthor, QzoneFetch], safe=True)
-    for field in (QzonePost.dated, QzoneAuthor.refused):
-        table = field.model._meta.table_name
-        columns = {column.name for column in database.get_columns(table, schema=current_schema(database.obj))}
-        if field.name not in columns:  # a table made by a version without it
-            migrate(SchemaMigrator.from_database(database.obj).add_column(table, field.name, field))
     QzoneFetch.get_or_create(id=1)

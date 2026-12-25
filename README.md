@@ -142,11 +142,11 @@ database.
 
 | Table | Holds |
 |---|---|
-| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id`: 0 once ETM has it (older versions put the ID of the message here), `error`: why it was left out (a post with any text here is not handed over), `dated`: whether its message starts with its time |
+| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id`: 0 once ETM has it (older versions put the ID of the message here), `error`: why it was left out (a post with any text here is not handed over) |
 | `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `refused`: the nickname Telegram refused as the name, `intro_id`, the pinned first message (0 if it is not known whether it arrived), and `pinned` once Telegram has answered the pin |
 | `qzone_fetch` | One row: the saved `cursor` and `stop_at` of the read under way, and `backfilled` once the first full read is done |
 
-The plugin creates the tables on start if they are missing (and adds the columns `dated` and `refused` to older ones).
+The plugin creates the tables on start if they are missing.
 With EFB stopped you can:
 
 - send the posts that were left out: `UPDATE qzone_post SET error = NULL WHERE message_id IS NULL;`
