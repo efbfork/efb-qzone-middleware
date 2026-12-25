@@ -22,7 +22,7 @@ from http.client import HTTPResponse
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryFile
-from typing import BinaryIO
+from typing import IO, BinaryIO
 from urllib.error import HTTPError
 
 from efb_telegram_master.bot_manager import QueuedDbLogContext
@@ -30,11 +30,14 @@ from efb_telegram_master.db import ChatAssoc, MsgLog, SlaveChatInfo, TopicAssoc,
 from efb_telegram_master.db_runtime import connection_scope
 from efb_telegram_master.message import ETMMsg
 from efb_telegram_master.outbound import RICH_MEDIA_KEY, DeliveryUncertainError, QueueRequest
+from efb_telegram_master.slave_message import SlaveMessageProcessor
+from efb_telegram_master.utils import smaller_photo
 from ehforwarderbot import MsgType, coordinator
 from ehforwarderbot.chat import GroupChat
 from peewee import fn
 from PIL import Image
 from telegram import InputFile, InputMedia, InputMediaAnimation, InputMediaDocument, InputMediaPhoto, InputMediaVideo
+from telegram.constants import FileSizeLimit
 from telegram.error import BadRequest
 
 from .models import QzoneAuthor, QzoneFetch, QzonePost, create_tables
@@ -56,7 +59,7 @@ STOP_WAIT = 300  # seconds; EFB's stop waits at most this long for the post that
 CALL_TIMEOUT = 120  # seconds; ETM adds the time that an upload takes
 MAX_REFUSALS = 5  # refused or failed reads of one saved page in a row before it is given up
 MAX_DOWNLOAD = 50 * 1024 * 1024  # bytes; larger pictures or videos are not downloaded, as they are kept in memory
-MAX_PHOTO = 10 * 1024 * 1024  # bytes; Telegram takes a larger picture only as a document
+MAX_RATIO = 20  # times as long as wide; Telegram takes a longer picture only as a document
 MIN_GIF = 10 * 1024  # bytes; Telegram refuses a message that shows a smaller GIF as an animation
 MAX_GIFS = 10  # animations in one message; Telegram takes no more uploaded GIFs from a bot in 5 minutes
 TOPIC_NAME_LIMIT = 128
@@ -80,8 +83,8 @@ def download(item: Media) -> bytes | None:
 
 
 def document_type(file: bytes | BinaryIO) -> str | None:
-    """The type, e.g. "gif", of a picture that Telegram takes only as a document: one of more than 10 MB, of more than
-    10000 pixels in width and height together, or more than 20 times as long as wide. None for any other file."""
+    """The type, e.g. "gif", of a picture that Telegram takes only as a document: one over ETM's limits for the bytes or
+    for the width and height together, or over MAX_RATIO. None for any other file."""
     data = BytesIO(file) if isinstance(file, bytes) else file
     size = data.seek(0, os.SEEK_END)
     try:
@@ -91,7 +94,20 @@ def document_type(file: bytes | BinaryIO) -> str | None:
     finally:
         data.seek(0)
     short, long = sorted(image.size)
-    return image.format.lower() if size > MAX_PHOTO or short + long > 10000 or long > 20 * short else None
+    gif = image.format == "GIF"
+    max_size = SlaveMessageProcessor.MAX_INNER_ANIMATION_SIZE if gif else FileSizeLimit.PHOTOSIZE_UPLOAD
+    over = size > max_size or short + long > SlaveMessageProcessor.IMG_MAX_SIDES or long > MAX_RATIO * short
+    return image.format.lower() if over else None
+
+
+def smaller_picture(file: bytes | BinaryIO) -> IO[bytes] | None:
+    """ETM's smaller copy of a picture that Telegram would take only as a document. None for any other file, for a GIF,
+    whose copy would stand still, for a picture over MAX_RATIO, as its copy would be too, or if ETM cannot make one."""
+    if document_type(file) in (None, "gif"):
+        return None
+    data = BytesIO(file) if isinstance(file, bytes) else file
+    short, long = sorted(Image.open(data).size)
+    return smaller_photo(data) if long <= MAX_RATIO * short else None
 
 
 def moves(file: bytes | BinaryIO) -> bool:
@@ -489,6 +505,8 @@ class Mirror:
             saved = self.saved_files(copies, post, missing)
             for item in missing:
                 file = saved.get(item.id) or download(item)
+                if file and item.kind == "photo" and (smaller := smaller_picture(file)):
+                    file = copies.enter_context(smaller)
                 size = file_size(file) if file else 0
                 if size > room:
                     file, size = None, 0
