@@ -47,9 +47,9 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   does not save files there itself.
 - One message can upload 2000 MB if ETM sends through a local Bot API server (its flag `local_tdlib_api`), else 50 MB.
 - Telegram takes an uploaded picture only up to 10 MB, up to 10000 pixels in width and height together, and up to 20
-  times as long as wide. For a picture with more bytes or pixels, ETM makes a smaller copy, a JPEG of at most 2560
-  pixels on its longer side, and only that copy is sent. A GIF over one of these limits, a picture that is too long for
-  its width, and one that ETM cannot make smaller are uploaded as documents, which the message shows below its other
+  times as long as wide. For a picture over a limit that is at most 3.5 times as long as wide, ETM makes a smaller copy,
+  a JPEG of at most 2560 pixels on its longer side, and only that copy is sent. Longer pictures, GIFs and pictures that
+  ETM cannot make smaller are uploaded as documents if they are over a limit. The message shows these below its other
   pictures.
 - A GIF with more than one frame is sent as an animation, so that it moves in Telegram too. Telegram takes no GIF under
   10 KB as an animation in such a message, and at most 10 uploaded GIFs from a bot in 5 minutes, over all its chats. So
@@ -81,9 +81,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
 
 - Python 3.10 or newer, ehforwarderbot 2.1.1 or newer.
 - ETM from the [Ovler-Young fork](https://github.com/Ovler-Young/efb-telegram-master), branch `dev`, in a version whose
-  queue sends a text with one file as a rich message and which can make pictures smaller (end of December 2026 or
-  newer). The plugin uses ETM's database models, connection handling and queue, so the ETM release on PyPI does not
-  work.
+  queue sends a text with one file as a rich message (end of December 2026 or newer). The plugin uses ETM's database
+  models, connection handling and queue, so the ETM release on PyPI does not work.
 - The QQ plugin (`milkice.qq`), connected to a go-cqhttp build that has the `get_qzone_feeds` action
   ([Ovler-Young/go-cqhttp](https://github.com/Ovler-Young/go-cqhttp), `09eba08` or newer).
 - A Telegram forum group in which ETM's main bot is an admin that can manage topics and pin messages. Auxiliary bots

@@ -891,23 +891,20 @@ def test_saved_files_are_sent_in_place_of_those_from_the_links(etm, monkeypatch,
     assert not [rich for *_, rich, _ in bot.sends[1:] if "无法加载" in rich["html"]]
 
 
-def test_saved_pictures_over_telegrams_limits_are_made_smaller_or_else_documents_below_the_others(
-    etm, monkeypatch, server
-):
+def test_saved_pictures_over_telegrams_limits_are_made_smaller_or_else_documents_below_the_others(etm, server):
     megabytes = 1024 * 1024
     files = [  # each of the first three over a limit is followed by one just within it
-        png(1000, 9001),
+        png(1000, 9001),  # too long to be made smaller
         png(1000, 9000),
-        png(2001, 100),  # a document: a smaller one would be as long for its width
+        png(2001, 100),
         png(2000, 100),
         gif(2).ljust(10 * megabytes + 1, b"\0"),  # a document although it moves
         gif(1).ljust(10 * megabytes, b"\0"),
-        png(30, 20).ljust(10_000_001, b"\0"),
-        png(1000, 9001)[:100],  # a document: broken, so that no smaller one can be made
+        png(30, 20).ljust(20 * megabytes, b"\0"),  # only the smaller one leaves room for the last picture
+        png(30, 20)[:50].ljust(10 * megabytes + 1, b"\0"),  # broken, so that it cannot be made smaller
     ]
-    monkeypatch.setattr(Mirror, "max_upload", 21 * megabytes)  # enough for all only with the smaller ones
     rows = [row("l1", 10001, "昵称A", 1, "八张", 8), row("l2", 10001, "昵称A", 2, "一张", 1)]
-    for post, saved_files in zip(rows, (files, files[2:3])):
+    for post, saved_files in zip(rows, (files, files[:1])):
         for number, data in enumerate(saved_files):
             saved(server.folder, post, f"p{number}.jpg").write_bytes(data)
     bot = FakeBot()
@@ -922,16 +919,15 @@ def test_saved_pictures_over_telegrams_limits_are_made_smaller_or_else_documents
         return "".join(f'<tg-document src="tg://document?id=p{number}"></tg-document>' for number in numbers)
 
     (many, uploads), (one, _) = [(rich, sent) for *_, rich, sent in bot.sends[1:]]
-    assert many["html"].endswith(f"<tg-collage>{photos(0, 1, 3, 5, 6)}</tg-collage>{documents(2, 4, 7)}")
-    assert [item["media"]["type"] for item in many["media"]] == ["photo"] * 5 + ["document"] * 3
-    names = ["p0.jpg", "p1.jpg", "p2.png", "p3.jpg", "p4.gif", "p5.jpg", "p6.jpg", "p7.png"]
+    assert many["html"].endswith(f"<tg-collage>{photos(1, 3, 5, 6)}</tg-collage>{documents(0, 2, 4, 7)}")
+    assert [item["media"]["type"] for item in many["media"]] == ["photo"] * 4 + ["document"] * 4
+    names = ["p0.png", "p1.jpg", "p2.png", "p3.jpg", "p4.gif", "p5.jpg", "p6.jpg", "p7.png"]
     assert sorted(file.filename for file in uploads.values()) == names
     sent = [uploads[name[:2]].input_file_content for name in names]
-    smaller = {number: Image.open(io.BytesIO(sent[number])) for number in (0, 6)}
-    assert [(image.format, image.size) for image in smaller.values()] == [("JPEG", (284, 2560)), ("JPEG", (30, 20))]
-    assert [data for number, data in enumerate(sent) if number not in smaller] == files[1:6] + files[7:]
+    smaller = Image.open(io.BytesIO(sent.pop(6)))
+    assert (smaller.format, smaller.size) == ("JPEG", (30, 20))
+    assert sent == files[:6] + files[7:]
     assert one["html"].endswith(f"<p>一张</p>{documents(0)}")
-    assert not list(server.copies.iterdir())
 
 
 def test_a_saved_gif_that_moves_is_sent_as_an_animation_among_the_other_pictures(etm, server):
