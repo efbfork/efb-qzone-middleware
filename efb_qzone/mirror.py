@@ -29,6 +29,7 @@ from efb_telegram_master.db import ChatAssoc, MsgLog, SlaveChatInfo, TopicAssoc,
 from efb_telegram_master.db_runtime import connection_scope
 from efb_telegram_master.message import ETMMsg
 from efb_telegram_master.outbound import RICH_MEDIA_KEY, DeliveryUncertainError, QueueRequest
+from efb_telegram_master.utils import smaller_photo
 from ehforwarderbot import MsgType, coordinator
 from ehforwarderbot.chat import GroupChat
 from peewee import fn
@@ -561,6 +562,12 @@ class Mirror:
             saved = self.saved_files(copies, post, missing)
             for item in missing:
                 file = saved.get(item.id) or download(item)
+                if file and item.kind == "photo" and document_type(file) not in (None, "gif"):
+                    data = BytesIO(file) if isinstance(file, bytes) else file
+                    short, long = sorted(Image.open(data).size)
+                    # a longer one stays a document, as in ETM's own messages: a copy would lose too much detail
+                    if long <= 3.5 * short and (smaller := smaller_photo(data)):
+                        file = copies.enter_context(smaller)
                 size = file_size(file) if file else 0
                 if size > room:
                     file, size = None, 0
