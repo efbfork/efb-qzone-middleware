@@ -9,7 +9,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import threading
 import time
 import urllib.request
@@ -47,6 +46,8 @@ SOURCE = "qzone.mirror"  # with a QQ number, the chat that ETM records a poster'
 START_DELAY = 60  # let ETM and the QQ client finish starting
 PAGE_DELAY = 10  # seconds between the pages of one pass; the feed is read with the user's own QQ login
 FETCHES = 4  # saved files of one post fetched at the same time
+CONNECTIONS = 8  # to the server of saved files at the same time, for one post
+PART = 1024 * 1024  # bytes; a larger saved file is fetched in parts of this size, several at the same time
 LATE = 3600  # seconds; a post sent later than this after it was posted starts with its time
 IDLE_DELAY = 30
 ERROR_DELAY = 60
@@ -131,19 +132,25 @@ class Saved:
     user: str = ""
     password_file: str = ""  # holds the password, or a line QQIMG_WEBDAV_PASSWORD=<password>
 
-    def open(self, name: str) -> HTTPResponse | None:
+    def open(self, name: str, start: int | None = None) -> HTTPResponse | None:
         """The server's answer with the file, or None if it has the folder but no such file. If it does not answer, or
-        answers with anything else, the error goes up."""
+        answers with anything else, the error goes up. With ``start``, it is asked for only the PART bytes from there
+        on, but may still answer with the whole file."""
         try:
-            return self.request("GET", f"{name[:2]}/{name}")
+            return self.request("GET", f"{name[:2]}/{name}", start)
         except HTTPError as error:
+            error.close()
+            if error.code == 416 and start == 0:  # some servers say so of an empty file
+                return self.open(name)
             if error.code != 404:
                 raise
         self.request("HEAD", "").close()  # a server whose disk is not mounted has no folder either: 404 again
         return None
 
-    def request(self, method: str, path: str) -> HTTPResponse:
+    def request(self, method: str, path: str, start: int | None = None) -> HTTPResponse:
         request = urllib.request.Request(f"{self.url.rstrip('/')}/{path}", method=method)
+        if start is not None:
+            request.add_header("Range", f"bytes={start}-{start + PART - 1}")
         if self.user:
             password = Path(self.password_file).expanduser().read_text("utf-8").strip()
             if line := re.search(r"^QQIMG_WEBDAV_PASSWORD=(.*)$", password, re.MULTILINE):
@@ -151,6 +158,24 @@ class Saved:
             login = b64encode(f"{self.user}:{password}".encode()).decode()
             request.add_unredirected_header("Authorization", f"Basic {login}")
         return urllib.request.urlopen(request, timeout=30)
+
+
+class NotThePart(Exception):
+    """The server of saved files has not answered with the part of the file that it was asked for."""
+
+
+def file_of(answer: HTTPResponse) -> tuple[int, str | None, str | None]:
+    """The size, tag and time of the file that the answer is, or is a part of."""
+    size = re.search(r"/(\d+)$", answer.headers.get("Content-Range", ""))
+    return int(size[1]) if size else answer.length or 0, answer.headers.get("ETag"), answer.headers.get("Last-Modified")
+
+
+def check_part(answer: HTTPResponse, start: int, size: int) -> None:
+    """Raise NotThePart if the answer is not the part from ``start`` on of a file of this size."""
+    end = min(start + PART, size)
+    given = answer.status, answer.headers.get("Content-Range"), answer.length
+    if given != (206, f"bytes {start}-{end - 1}/{size}", end - start):
+        raise NotThePart
 
 
 def topic_name(nickname: str | None, uin: int) -> str:
@@ -453,22 +478,69 @@ class Mirror:
         if not (self.saved and post):
             return {}
         name = hashlib.sha256(post.key.encode()).hexdigest()
-        with ThreadPoolExecutor(FETCHES) as pool:
-            files = pool.map(lambda item: self.copy(copies, f"{name}-{item.id}.{EXTENSIONS[item.kind]}"), media)
+        others = CONNECTIONS - min(FETCHES, len(media))  # each file has a connection of its own
+        with ThreadPoolExecutor(others) as helpers, ThreadPoolExecutor(FETCHES) as pool:
+            names = [f"{name}-{item.id}.{EXTENSIONS[item.kind]}" for item in media]
+            files = pool.map(lambda name: self.copy(copies, name, helpers), names)
             return {item.id: file for item, file in zip(media, files) if file}
 
-    def copy(self, copies: ExitStack, name: str) -> BinaryIO | None:
+    def copy(self, copies: ExitStack, name: str, helpers: ThreadPoolExecutor) -> BinaryIO | None:
         """A copy of the saved file; None if there is none, or if it is too large to upload. It has no name on the disk,
         so that nothing is left of it once it is closed or the process is killed."""
-        if (answer := self.saved.open(name)) is None:
+        try:
+            return self.fetch(copies, name, helpers)
+        except NotThePart:
+            return self.fetch(copies, name)
+
+    def fetch(self, copies: ExitStack, name: str, helpers: ThreadPoolExecutor | None = None) -> BinaryIO | None:
+        """What ``copy`` returns. With ``helpers``, the file is fetched in parts, here and by them, if the server gives
+        parts. If one fails, the others end and the error goes up. So it does if the file changes meanwhile: it may still
+        be being written, and must not be read again at once. NotThePart is only for a part that is not as asked."""
+        if (first := self.saved.open(name, 0 if helpers else None)) is None:
             return None
-        with answer:
-            if (answer.length or 0) > self.max_upload:
+        ended, writing = threading.Event(), threading.Lock()
+
+        def write(answer: HTTPResponse, start: int) -> None:
+            while not ended.is_set() and (chunk := answer.read(64 * 1024)):
+                with writing:
+                    file.seek(start)
+                    file.write(chunk)
+                start += len(chunk)
+            if answer.length and not ended.is_set():  # announced, but not read
+                raise ValueError("not a whole file")
+
+        def write_parts() -> None:
+            for start in starts:  # each part goes to one of the threads
+                if ended.is_set():
+                    return
+                if (part := self.saved.open(name, start)) is None:
+                    raise ValueError("the file is gone")
+                with part:
+                    if file_of(part) != whole:
+                        raise ValueError("the file has changed")
+                    check_part(part, start, whole[0])
+                    write(part, start)
+
+        with first:
+            whole = file_of(first)
+            if first.status == 206:
+                check_part(first, 0, whole[0])
+            if whole[0] > self.max_upload:
                 return None
             file = copies.enter_context(TemporaryFile())  # noqa: SIM115 - closed with the others
-            shutil.copyfileobj(answer, file)
-            if answer.length:  # announced, but not read
-                raise ValueError("not a whole file")
+            rest = range(PART, whole[0], PART) if first.status == 206 else ()
+            starts = iter(rest)
+            helping = [helpers.submit(write_parts) for _ in rest[: CONNECTIONS - 1]]
+            for helper in helping:
+                helper.add_done_callback(lambda helper: helper.cancelled() or helper.exception() and ended.set())
+            try:
+                write(first, 0)
+                write_parts()
+                for helper in helping:
+                    if not helper.cancel():  # no part is left for one that has not begun
+                        helper.result()
+            finally:
+                ended.set()
         file.seek(0)
         return file
 

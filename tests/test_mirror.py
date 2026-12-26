@@ -9,6 +9,7 @@ import hashlib
 import io
 import itertools
 import logging
+import random
 import tempfile
 import threading
 import urllib.request
@@ -324,7 +325,8 @@ def etm(tmp_path, monkeypatch):
 def server(tmp_path, monkeypatch):
     """The server of saved files, with a login: it has those in ``folder``, and ``saved`` is the plugin's setting for
     it. ``trouble`` is what goes wrong there: an error status, for the folder too (404 is a server without its disk),
-    "silent" for no answer, or "cut" for one that ends early. The plugin's copies of the files go to ``copies``."""
+    "silent" for no answer, or "cut" for one that ends early. It gives a part of a file if it is asked for one;
+    ``part_trouble`` is what goes wrong with the third part. The plugin's copies of the files go to ``copies``."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -337,10 +339,29 @@ def server(tmp_path, monkeypatch):
             if self.headers["Authorization"] != f"Basic {b64encode(b'someone:secret').decode()}":
                 status = 401
             data = file.read_bytes() if status == 200 and self.command == "GET" else b""
+            trouble, tag, whole = server.trouble, "one", len(data)
+            if (asked := self.headers["Range"]) and data and server.part_trouble != "no parts":
+                start, last = map(int, asked.removeprefix("bytes=").split("-"))
+                if start == 2 * mirror_module.PART:
+                    trouble, server.part_trouble = server.part_trouble, None
+                tag = "two" if trouble == "changed" else tag
+                start += trouble == "moved"
+                data = data[start : last + (trouble != "short")]
+                status = trouble if isinstance(trouble, int) else 206
+                if trouble == "emptied":  # it is about to be written anew
+                    data, status = b"", 200
+            server.running.append(self.path)
+            server.most = max(server.most, len(server.running))
+            sleep(0.02 * (status == 206))  # so that those of the same time meet
             self.send_response(status)
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("ETag", tag)
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{start + len(data) - 1}/{whole}")
+                server.parts += 1
+            server.running.remove(self.path)  # before the headers: they can already make the plugin give up this answer
             self.end_headers()
-            self.wfile.write(data[:-1] if server.trouble == "cut" else data)
+            self.wfile.write(data[:-1] if trouble == "cut" else data)
 
         do_HEAD = do_GET
 
@@ -358,7 +379,7 @@ def server(tmp_path, monkeypatch):
     copies.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(copies))
     server = SimpleNamespace(folder=folder, copies=copies, saved=Saved(url, "someone", str(password)), trouble=None)
-    server.asked = 0
+    server.asked, server.parts, server.part_trouble, server.running, server.most = 0, 0, None, [], 0
     yield server
     http.shutdown()
     http.server_close()
@@ -1229,12 +1250,12 @@ def test_the_saved_files_of_a_post_are_fetched_four_at_a_time(etm, monkeypatch, 
         saved(server.folder, post, f"p{number}.jpg").write_bytes(b"%d" % number)
     four, running, most, fetch = threading.Barrier(4), [], [], Saved.open
 
-    def fetch_together(self, name):
+    def fetch_together(self, name, start=None):
         running.append(name)
         most.append(len(running))
         if "-p8." not in name:
             four.wait(5)
-        answer = fetch(self, name)
+        answer = fetch(self, name, start)
         running.remove(name)
         return answer
 
@@ -1245,6 +1266,56 @@ def test_the_saved_files_of_a_post_are_fetched_four_at_a_time(etm, monkeypatch, 
     assert max(most) == 4 and len(most) == 9
     files = {name: file.input_file_content for name, file in bot.sends[-1][-1].items()}
     assert files == {f"p{number}": b"%d" % number for number in range(9)}
+
+
+@pytest.mark.parametrize(
+    ("trouble", "tries", "others"),
+    [
+        (None, 0, 0),
+        ("cut", 1, 0),
+        (503, 1, 1),
+        ("moved", 0, 1),
+        ("short", 0, 1),
+        ("changed", 1, 0),
+        ("emptied", 1, 1),
+        (416, 1, 1),
+        ("no parts", 0, 5),
+    ],
+)
+def test_large_saved_files_are_fetched_in_parts(etm, monkeypatch, server, trouble, tries, others):
+    """After a part that fails, or a file that changes meanwhile, the post waits and is tried again. A file of which the
+    server gives another part than the one asked for is fetched in one piece. ``others`` counts the server's answers
+    that are not parts."""
+    monkeypatch.setattr(mirror_module, "PART", 1000)
+    post = row("g1", 11, "昵称", 1, "五张图", 5)
+    files = {f"p{number}": random.Random(number).randbytes(9000 + number) for number in range(5)}
+    for name, data in files.items():
+        saved(server.folder, post, f"{name}.jpg").write_bytes(data)
+    server.part_trouble = trouble
+    waits, bot = [], FakeBot()
+    mirror = start(etm, bot, FakeQQ({"": ([post], "")}), saved=server.saved)
+    assert not mirror.fetch_page()
+    mirror.stopped = SimpleNamespace(wait=lambda delay: waits.append(delay) or delay == mirror_module.IDLE_DELAY)
+    mirror.send_loop()
+    settle(etm.manager)
+
+    assert {name: file.input_file_content for name, file in bot.sends[-1][-1].items()} == files
+    assert waits.count(mirror_module.ERROR_DELAY) == tries
+    assert server.asked - server.parts == others
+    assert server.most <= mirror_module.CONNECTIONS
+    assert (server.most > mirror_module.FETCHES) == (server.parts > 0)
+
+
+def test_of_a_saved_file_too_large_to_upload_only_the_first_part_is_asked_for(etm, monkeypatch, server):
+    monkeypatch.setattr(mirror_module, "PART", 1000)
+    monkeypatch.setattr(Mirror, "max_upload", 8999, raising=False)
+    post = row("g1", 11, "昵称", 1, "一张图", 1)
+    saved(server.folder, post, "p0.jpg").write_bytes(bytes(9000))
+    bot = FakeBot()
+    drain(start(etm, bot, FakeQQ({"": ([post], "")}), saved=server.saved))
+
+    assert bot.sends[-1][-1]["p0"].input_file_content != bytes(9000)  # from its link
+    assert server.asked == 1
 
 
 def test_a_new_topic_is_saved_and_gets_its_first_message_10_seconds_later(etm, monkeypatch):
