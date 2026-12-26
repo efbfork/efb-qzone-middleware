@@ -1541,6 +1541,22 @@ def test_a_stored_post_that_is_not_whole_is_not_given(middleware, missing):
     assert middleware.shared_post(10001, "unknown") is None
 
 
+def test_an_empty_original_is_left_out_if_it_is_the_post_itself(middleware):
+    own = {"curlikekey": "own", "orglikekey": "own"}
+    originals = {
+        "plain": {"cell_comm": own},
+        "repost": {"cell_comm": own | {"orglikekey": "other"}},
+        "with an author": {"cell_comm": own, "cell_userinfo": ORIGINAL["cell_userinfo"]},
+    }
+    posts = [row(cell, 10001, "昵称A", 1, "说说", original=original) for cell, original in originals.items()]
+    for post in posts:
+        post["comm"] |= own
+    Mirror.store(posts)
+    assert "cell_original" not in middleware.shared_post(10001, "plain")
+    assert middleware.shared_post(10001, "repost") is None
+    assert middleware.shared_post(10001, "with an author") is None
+
+
 @pytest.mark.parametrize(
     "answer",
     [None, ("image/jpeg", b"stand-in", 8), ("image/gif\r\nretcode: -899", b"unknown", 7)],

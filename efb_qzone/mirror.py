@@ -303,7 +303,12 @@ class Mirror:
             raw = QzonePost.select(QzonePost.raw).where(QzonePost.key == key).scalar()
         row = json.loads(raw or "{}")
         post = {name if name.startswith("cell_") else f"cell_{name}": part for name, part in row.items()}
-        quoted = (post.get("cell_original") or {}).get("cell_summary") or {}
+        original = post.get("cell_original") or {}
+        source = (original.get("cell_comm") or {}).get("orglikekey")  # in a repost, the key of another post
+        parts = map(original.get, ("cell_userinfo", "cell_summary", "cell_pic", "cell_video"))
+        if source and source == post["cell_comm"].get("curlikekey") and not any(parts):
+            del post["cell_original"]  # the post is no repost
+        quoted = original.get("cell_summary") or {}
         if quoted.get("summary"):  # the feed puts a colon before the text of an original, the page does not
             quoted["summary"] = quoted["summary"].removeprefix("：")
         if not post or not whole(post):
