@@ -1358,6 +1358,25 @@ def test_a_marked_post_is_kept_back_until_the_mark_is_gone(etm, monkeypatch):
     assert sent_by(bot) == [("p2", 1), ("p1", 1), ("p3", 1)]
 
 
+def page(post: dict) -> dict:
+    """The post as its public page has it."""
+    return {f"cell_{name}": part for name, part in post.items()}
+
+
+def test_a_shared_post_is_sent_once_and_only_when_the_feed_gives_it(etm):
+    bot, qq = FakeBot(), FakeQQ({"": ([A0], "")})
+    mirror = start(etm, bot, qq)
+    drain(mirror)
+    mirror.keep_shared_post(page(row("b3", 10002, "昵称B", 301, "分享的文字")))
+    assert not mirror.send_next()
+    QzonePost.update(error="paused").where(QzonePost.source == "share").execute()  # as if new posts were held then
+
+    qq.pages = {"": ([B3, A2], "c2"), "c2": ([C1, A0], "")}
+    drain(mirror)  # goes on to the second page, although the shared post is newer than all of the first
+    assert sent_texts(bot) == ["A 的第一条", "C 的说说", "A 的第二条", "B 的说说"]
+    assert [(post.time, post.source) for post in QzonePost.select().where(QzonePost.uin == 10002)] == [(300, "feed")]
+
+
 def test_a_post_that_cannot_be_rendered_is_left_out(etm, caplog):
     bot = FakeBot()
     broken = row("b1", 11, "昵称", 1, summary="not what the feed gives")
@@ -1495,6 +1514,20 @@ def test_a_stored_post_is_not_given_if_a_file_is_neither_saved_nor_at_its_link(m
     link = picture(0)["photourl"]["1"]["url"]
     answer_downloads(monkeypatch, {link: answer} if answer else {})
     assert middleware.shared_post(10001, "e1") is None
+
+
+def test_a_post_from_a_page_is_kept_and_given_back_but_replaces_none(middleware):
+    original = ORIGINAL | {"cell_summary": {"summary": "原文", "hasmore": 0}}
+    posts = [row(cell, 10001, "昵称A", 1, "转发", 2, original=original) for cell in ("e1", "e2")]
+    changed = [post | {"summary": {"summary": "改过", "hasmore": 0}} for post in posts]
+    middleware.keep_shared_post(page(posts[0]))
+    Mirror.store(posts[1:])
+    for post in changed:
+        middleware.keep_shared_post(page(post))
+    Mirror.store(changed[1:])
+    assert [middleware.shared_post(10001, cell) for cell in ("e1", "e2")] == [page(post) for post in posts]
+    middleware.keep_shared_post({"cell_summary": {"summary": "没有编号"}})
+    assert [post.source for post in QzonePost.select().order_by(QzonePost.id)] == ["share", "feed"]
 
 
 def test_only_the_address_of_a_saved_file_gets_the_login(middleware, server):
