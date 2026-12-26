@@ -229,6 +229,7 @@ class Manager(TelegramBotManager):
 
     SHUTDOWN_DRAIN_TIMEOUT = 0.2
     TRANSPORT_RETRY_SECONDS = UNCONFIRMED_SEND_COOLDOWN_SECONDS = 0.01
+    paused = False  # whether all rows wait
 
     def __init__(self, bot: FakeBot, db: DatabaseManager, path: Path):
         self._bot, self.me, self._local_mode = bot, bot.me, bot.local
@@ -258,7 +259,8 @@ class Manager(TelegramBotManager):
                 if self.ended:
                     return
                 self._outbound_scheduler.harvest_completed()
-                self._outbound_scheduler.dispatch_once()
+                if not self.paused:
+                    self._outbound_scheduler.dispatch_once()
             self._outbound_scheduler.wake_event.wait(0.01)
 
     def stop(self) -> None:
@@ -1156,6 +1158,26 @@ def person(number: int) -> None:
 
 def posts(uin: int, *times: int) -> list[dict]:
     return [row(f"p{time}", uin, "昵称", time, "说说") for time in times]
+
+
+def test_etm_has_a_post_under_its_key_in_its_queue_and_after_a_restart_in_its_message_log(etm, monkeypatch):
+    bot = FakeBot()
+    person(11)
+    mirror = start(etm, bot, qq := FakeQQ({"": (posts(11, 1), "")}))
+    assert not mirror.fetch_page()
+    monkeypatch.setattr(Manager, "paused", True)
+    assert mirror.send_next() and queued(etm.manager) == [("p1", False)]
+    post = QzonePost.get()
+    assert (post.message_id, post.dated, post.error) == (0, True, None)
+    queue, columns = etm.manager._outbound_queue, "priority, operation, slave_id, required_sender_bot_id"
+    with queue._lock:
+        rows = queue.connection.execute(f"SELECT {columns} FROM outbound_queue").fetchall()
+    assert rows == [(0, "send_message", "qzone.mirror 11", None)]
+    Manager.paused = False
+    drain(start(etm, bot, qq))  # after a restart ETM sends it, and the plugin does not hand it over again
+    (log,) = MsgLog.select().where(MsgLog.slave_origin_uid == "qzone.mirror 11")
+    assert (log.slave_message_id, log.master_msg_id) == (post.key, f"{CHAT}.{bot.sends[0][2]}")
+    assert len(bot.sends) == 1 and bot.sends[0][3].keys() == {"html"}  # a rich message without files
 
 
 def test_a_topic_that_takes_longer_than_etm_waits_for_it_is_made_once(etm, monkeypatch):
