@@ -75,6 +75,16 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   first message. That is a matter of seconds, or at most 5 minutes if Telegram does not answer; the stop time limit of
   EFB's service (`TimeoutStopSec` in systemd) should allow for it. If EFB is killed just between handing over a post and
   marking it, the post is sent twice.
+- Other modules in the same EFB can ask the middleware for a stored post, for example the QQ plugin when somebody shares
+  one in a chat. `shared_post(uin, post_id)` returns the post in the shape that QQ Zone's public page has, or `None` if
+  it is not stored or something is missing: the end of a long text, pictures after the ninth, or the original of a
+  repost, its author or its content. The feed cuts the text of an original near 500 characters without saying so, and
+  may show its video as a still picture without a size. So the answer is also `None` for an original of 490 characters
+  or more, and for one with such a picture. A picture or video that is saved has the address of the saved file in place
+  of its link. One that is not saved, or only as the placeholder that QQ sends for a withdrawn one, keeps its link if
+  the link still gives the file. If it does not, the answer is `None`.
+  `saved_headers(address)` returns the request headers with the login for the address of a saved file, and `None` for any
+  other address. Both only read.
 - Every message the plugin bridges passes through unchanged.
 
 ## Requirements
