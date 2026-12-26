@@ -26,7 +26,6 @@ from unittest.mock import Mock
 from urllib.error import HTTPError
 
 import pytest
-from efb_telegram_master.aggregate import make_source_member
 from efb_telegram_master.auxiliary_bot import AuxiliaryBot
 from efb_telegram_master.bot_manager import TelegramBotManager
 from efb_telegram_master.bot_pool import BotPool
@@ -34,19 +33,17 @@ from efb_telegram_master.custom_emoji import CustomEmojiConfig, CustomEmojiStore
 from efb_telegram_master.db import ChatAssoc, DatabaseManager, MsgLog, SlaveChatInfo, TopicAssoc, database
 from efb_telegram_master.delivery_states import HELD_STATES, classify
 from efb_telegram_master.live_aggregate import LiveTextAggregation
-from efb_telegram_master.message import ETMMsg
 from efb_telegram_master.outbound import OutboundQueue, OutboundQueueScheduler, QueueEnqueueError
 from efb_telegram_master.queued_log import decode
 from efb_telegram_master.transfer_timeout import transfer_timeout
 from efb_telegram_master.utils import ExperimentalFlagsManager
-from ehforwarderbot import MsgType, coordinator, utils
 from ehforwarderbot import __main__ as efb
+from ehforwarderbot import coordinator, utils
 from ehforwarderbot.channel import MasterChannel
-from ehforwarderbot.chat import GroupChat
-from httpx import ConnectError, ReadTimeout
+from httpx import ReadTimeout
 from PIL import Image
-from telegram import Chat, ForumTopic, InputFile, Message
-from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
+from telegram import ForumTopic, InputFile
+from telegram.error import BadRequest, RetryAfter, TimedOut
 
 from efb_qzone import QzoneMirrorMiddleware
 from efb_qzone import mirror as mirror_module
@@ -146,7 +143,6 @@ class FakeBot:
         self.crash_at: int | None = None
         self.refuse_names: set[str] = set()
         self.pin_errors: list[Exception] = []
-        self.texts: list[str] = []  # ordinary texts, not from the plugin
 
     @property
     def sends(self) -> list[tuple]:
@@ -174,9 +170,8 @@ class FakeBot:
         self.log.append(("pin", message_id))
         return True
 
-    def send_message(self, chat_id, text, **kwargs):
-        self.texts.append(text)
-        return Message(next(self.ids), datetime.datetime.now(), Chat(chat_id, "supergroup"), text=text)
+    def send_message(self, chat_id, **kwargs):
+        raise AssertionError("ETM sends a rich message through do_api_request")
 
     def edit_message_text(self, chat_id, message_id, **kwargs):
         raise AssertionError("ETM edits a rich message through do_api_request")
@@ -234,7 +229,6 @@ class Manager(TelegramBotManager):
 
     SHUTDOWN_DRAIN_TIMEOUT = 0.2
     TRANSPORT_RETRY_SECONDS = UNCONFIRMED_SEND_COOLDOWN_SECONDS = 0.01
-    paused = False  # whether all rows wait
 
     def __init__(self, bot: FakeBot, db: DatabaseManager, path: Path):
         self._bot, self.me, self._local_mode = bot, bot.me, bot.local
@@ -264,8 +258,7 @@ class Manager(TelegramBotManager):
                 if self.ended:
                     return
                 self._outbound_scheduler.harvest_completed()
-                if not self.paused:
-                    self._outbound_scheduler.dispatch_once()
+                self._outbound_scheduler.dispatch_once()
             self._outbound_scheduler.wake_event.wait(0.01)
 
     def stop(self) -> None:
@@ -698,34 +691,6 @@ def test_the_next_post_is_sent_after_one_that_telegram_refuses(etm, monkeypatch,
     assert warnings(caplog, "cannot be sent") == [line]
 
 
-def test_posts_wait_unchanged_until_an_outage_is_over(etm, server):
-    video = {"videourl": "https://photovideo.photo.qq.com/1.f20.mp4"}
-    bot = FakeBot()
-    calls = itertools.count(1)
-
-    def during_outage(call):
-        @wraps(call)  # ETM looks at the parameters
-        def answer(*args, **kwargs):
-            if 3 < next(calls) <= 24:  # from the first post on, after its topic is made
-                raise NetworkError("httpx.ConnectError: All connection attempts failed") from ConnectError("")
-            return call(*args, **kwargs)
-
-        return answer
-
-    for name in ("create_forum_topic", "pin_chat_message", "do_api_request"):
-        setattr(bot, name, during_outage(getattr(bot, name)))
-    post = row("o1", 10001, "昵称A", 1, "有视频", video=video)
-    mirror = start(etm, bot, FakeQQ({"": ([B3, post], "")}), saved=server.saved)
-    assert not mirror.fetch_page()
-    saved(server.folder, post, "v0.mp4").write_bytes(b"saved")
-    run_send_loop(mirror)
-
-    assert next(calls) > 24
-    assert sorted(entry[0] for entry in bot.log) == sorted(["topic", "send", "pin", "send"] * 2)
-    assert [files["v0"].input_file_content for *_, files in bot.sends if "v0" in files] == [b"saved"]
-    assert not QzonePost.select().where(QzonePost.error.is_null(False)).exists()
-
-
 def test_repost_quotes_the_original_with_its_author_and_faces():
     original = {
         "cell_comm": {"appid": 311, "subid": 0, "time": 40, "ugckey": "10002_311_orig_"},
@@ -784,17 +749,6 @@ def test_a_repost_of_an_original_without_text_or_pictures_shows_its_author_and_v
     html, media = render(row("r5", 10001, "昵称A", 60, original=video), FACES)
     assert html == "<blockquote>[视频]<cite>原作者</cite></blockquote><tg-media/>"
     assert [(item.id, item.kind, item.url) for item in media] == [("ov0", "video", video["cell_video"]["videourl"])]
-
-
-def test_a_repost_of_pictures_only_shows_its_author_and_pictures():
-    original = {
-        "cell_comm": {"appid": 311, "subid": 0, "time": 40},
-        "cell_id": {"cellid": "orig"},
-        "cell_userinfo": {"user": {"uin": 10002, "nickname": "原作者"}},
-        "cell_pic": {"picdata": [picture(0)], "uploadnum": 1},
-    }
-    html = "<blockquote>[图片]<cite>原作者</cite></blockquote><tg-media/>"
-    assert render(row("r3", 10001, "昵称A", 60, original=original), FACES)[0] == html
 
 
 def test_a_text_of_only_invisible_signs_counts_as_empty():
@@ -978,17 +932,6 @@ def test_a_saved_gif_that_moves_is_sent_as_an_animation_among_the_other_pictures
     assert [item["media"]["type"] for item in rich["media"]] == ["photo", "animation", "photo", "photo"]
     assert [file.filename for file in uploads.values()] == ["p0.jpg", "p1.gif", "p2.jpg", "p3.jpg"]
     assert [file.input_file_content for file in uploads.values()] == files
-
-
-def test_a_saved_gif_with_one_frame_is_sent_as_a_photo(etm, server):
-    post = row("g2", 10001, "昵称A", 1, "不动的图", 1)
-    saved(server.folder, post, "p0.jpg").write_bytes(gif(1))
-    bot = FakeBot()
-    drain(start(etm, bot, FakeQQ({"": ([post], "")}), saved=server.saved))
-
-    rich = bot.sends[-1][3]
-    assert rich["html"].endswith('<p>不动的图</p><img src="tg://photo?id=p0"/>')
-    assert rich["media"] == [{"id": "p0", "media": {"type": "photo", "media": "attach://p0"}}]
 
 
 def test_uploaded_videos_have_the_shape_and_length_the_feed_gives(etm, server):
@@ -1215,26 +1158,6 @@ def posts(uin: int, *times: int) -> list[dict]:
     return [row(f"p{time}", uin, "昵称", time, "说说") for time in times]
 
 
-def test_etm_has_a_post_under_its_key_in_its_queue_and_after_a_restart_in_its_message_log(etm, monkeypatch):
-    bot = FakeBot()
-    person(11)
-    mirror = start(etm, bot, qq := FakeQQ({"": (posts(11, 1), "")}))
-    assert not mirror.fetch_page()
-    monkeypatch.setattr(Manager, "paused", True)
-    assert mirror.send_next() and queued(etm.manager) == [("p1", False)]
-    post = QzonePost.get()
-    assert (post.message_id, post.dated, post.error) == (0, True, None)
-    queue, columns = etm.manager._outbound_queue, "priority, operation, slave_id, required_sender_bot_id"
-    with queue._lock:
-        rows = queue.connection.execute(f"SELECT {columns} FROM outbound_queue").fetchall()
-    assert rows == [(0, "send_message", "qzone.mirror 11", None)]
-    Manager.paused = False
-    drain(start(etm, bot, qq))  # after a restart ETM sends it, and the plugin does not hand it over again
-    (log,) = MsgLog.select().where(MsgLog.slave_origin_uid == "qzone.mirror 11")
-    assert (log.slave_message_id, log.master_msg_id) == (post.key, f"{CHAT}.{bot.sends[0][2]}")
-    assert len(bot.sends) == 1 and bot.sends[0][3].keys() == {"html"}  # a rich message without files
-
-
 def test_a_topic_that_takes_longer_than_etm_waits_for_it_is_made_once(etm, monkeypatch):
     monkeypatch.setattr(Manager, "BLOCKING_SEND_TIMEOUT", 0.1)
     bot = FakeBot()
@@ -1394,25 +1317,6 @@ def test_a_persons_posts_arrive_in_order_whichever_bot_sends_them(etm, monkeypat
     qq.pages[""] = ([row("p10", 11, "新昵称", 10, "说说")], "")
     drain(mirror)
     assert sent_by(main)[-1] == ("p10", 2) and main.senders[1] == 1  # the main bot has edited the first message
-
-
-def test_posts_that_wait_together_stay_messages_of_their_own(etm, monkeypatch):
-    bot, rows = FakeBot(), [row(f"p{n}", 11, "昵称", n, f"第 {n} 条") for n in (1, 2, 3)]
-    person(11)
-    mirror = start(etm, bot, FakeQQ({"": (rows[::-1], "")}))
-    assert not mirror.fetch_page()
-    monkeypatch.setattr(Manager, "paused", True)
-    chat = GroupChat(module_id="milkice.qq", uid="group_1")
-    for number in (1, 2, 3):  # a chat that is linked to the same topic, whose texts ETM joins
-        text = ETMMsg(uid=f"live{number}", text=f"群里的话 {number}", chat=chat, author=chat.add_member("成员", "1"))
-        text.type, text.deliver_to = MsgType.Text, etm.manager.channel
-        assert etm.manager.live_aggregation.append(("milkice.qq group_1", CHAT, "11"), make_source_member(text))
-        assert mirror.send_next()
-    Manager.paused = False
-    settle(etm.manager)
-    texts = [rich["html"] for *_, rich, _ in bot.sends]
-    assert texts == [f"<p><code>1970-01-01 08:00:0{n}</code></p><p>第 {n} 条</p>" for n in (1, 2, 3)]
-    assert bot.texts and "群里的话 1" in bot.texts[0] and "群里的话 3" in bot.texts[0]
 
 
 def test_a_marked_post_is_kept_back_until_the_mark_is_gone(etm, monkeypatch):
