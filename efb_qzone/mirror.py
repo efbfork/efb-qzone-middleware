@@ -37,7 +37,7 @@ from telegram import InputFile, InputMedia, InputMediaAnimation, InputMediaDocum
 from telegram.error import BadRequest
 
 from .models import QzoneAuthor, QzoneFetch, QzonePost, create_tables
-from .render import Media, render, render_intro
+from .render import STAND_INS, TOKEN_RE, Media, face_html, render, render_intro
 
 log = logging.getLogger(__name__)
 
@@ -62,6 +62,7 @@ MIN_GIF = 10 * 1024  # bytes; Telegram refuses a message that shows a smaller GI
 MAX_GIFS = 10  # animations in one message; Telegram takes no more uploaded GIFs from a bot in 5 minutes
 TOPIC_NAME_LIMIT = 128
 EXTENSIONS = {"photo": "jpg", "video": "mp4"}
+CUT = 490  # characters shown; the feed cuts the text of an original near 500 and does not say so
 # What QQ (and one linked site) sends in place of a withdrawn picture or video, by size: its SHA-256. Such a file may have
 # been saved as the post's own.
 STANDINS = {
@@ -93,6 +94,22 @@ def download(item: Media) -> bytes | None:
     except Exception as error:  # noqa: BLE001 - a missing file becomes a note in the message
         log.info("QQ Zone media could not be downloaded (%s)", type(error).__name__)
         return None
+
+
+def standin(answer: HTTPResponse) -> bool:
+    """Whether the file that the answer is, or is a part of, is one of STANDINS."""
+    known = STANDINS.get(file_of(answer)[0])
+    return bool(known) and hashlib.sha256(answer.read()).hexdigest() == known
+
+
+def live(item: Media) -> bool:
+    """Whether the link still gives the picture or video. QQ marks most of what it sends in place of one as "retcode"."""
+    try:
+        request = urllib.request.Request(item.url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(request, timeout=10) as answer:
+            return not (answer.headers["retcode"] or standin(answer))
+    except Exception:  # noqa: BLE001 - whatever is wrong with it, it does not give the file
+        return False
 
 
 def document_type(file: bytes | BinaryIO) -> str | None:
@@ -157,10 +174,7 @@ class Saved:
         if (answer := self.open(name, 0)) is None:
             return None
         with answer:
-            standin = STANDINS.get(file_of(answer)[0])
-            if standin and hashlib.sha256(answer.read()).hexdigest() == standin:
-                return None
-        return f"{self.folder}{name[:2]}/{name}"
+            return None if standin(answer) else f"{self.folder}{name[:2]}/{name}"
 
     def open(self, name: str, start: int | None = None) -> HTTPResponse | None:
         """The server's answer with the file, or None if it has the folder but no such file. If it does not answer, or
@@ -215,14 +229,28 @@ def check_part(answer: HTTPResponse, start: int, size: int) -> None:
 
 def whole(post: dict) -> bool:
     """Whether nothing is missing in the post, given in the shape of its public page. The feed may cut a long text, give
-    only 9 of more pictures, and leave out who wrote the original."""
-    original = post.get("cell_original") or {}
-    for part in (post, original):
-        pic = part.get("cell_pic") or {}
-        fewer = len(pic.get("picdata") or []) < (pic.get("uploadnum") or 0)
-        if fewer or (part.get("cell_summary") or {}).get("hasmore"):
+    only 9 of more pictures, show the original's video as a still picture without a size, and leave out the original, its
+    author or its content."""
+    original, comm = post.get("cell_original") or {}, post["cell_comm"]
+    if not original and comm.get("orglikekey") != comm.get("curlikekey"):  # they differ in a repost
+        return False
+    for part in filter(None, (post, original)):
+        summary, pic, video = (part.get(name) or {} for name in ("cell_summary", "cell_pic", "cell_video"))
+        text, pictures = summary.get("summary") or "", pic.get("picdata") or []
+        if summary.get("hasmore") or text.strip() in STAND_INS or len(pictures) < (pic.get("uploadnum") or 0):
             return False
-    return not original or bool(original.get("cell_userinfo"))
+        if video and not video.get("videourl"):
+            return False
+        for picture in pictures:
+            full = (picture.get("photourl") or {}).get("1") or {}
+            still = part is original and not full.get("width")
+            if not (picture.get("videodata") or {}).get("videourl") and (still or not full.get("url")):
+                return False
+        if part is original:
+            shown = TOKEN_RE.sub(lambda t: face_html(t["code"], {}) if t["code"] else f"@{t['nick']}", text)
+            if len(shown) >= CUT or not (text or pictures or video) or not original.get("cell_userinfo"):
+                return False
+    return True
 
 
 def topic_name(nickname: str | None, uin: int) -> str:
@@ -268,23 +296,31 @@ class Mirror:
 
     def shared_post(self, uin: int, post_id: str) -> dict | None:
         """The stored post in the shape of its public page, with the addresses of the saved files in place of their links;
-        None if it is not stored or not whole. If the server of saved files does not answer, the error goes up."""
+        None if it is not stored or not whole, or if a file is not saved and its link does not give it any more. If the
+        server of saved files does not answer, the error goes up."""
         key = f"{uin}_311_{post_id}_"
         with connection_scope(database):
             raw = QzonePost.select(QzonePost.raw).where(QzonePost.key == key).scalar()
         row = json.loads(raw or "{}")
         post = {name if name.startswith("cell_") else f"cell_{name}": part for name, part in row.items()}
+        quoted = (post.get("cell_original") or {}).get("cell_summary") or {}
+        if quoted.get("summary"):  # the feed puts a colon before the text of an original, the page does not
+            quoted["summary"] = quoted["summary"].removeprefix("：")
         if not post or not whole(post):
             return None
-        if not self.saved:
-            return post
         media, name, text = render(row, {})[1], hashlib.sha256(key.encode()).hexdigest(), json.dumps(post)
         with ThreadPoolExecutor(CONNECTIONS) as pool:
-            names = [f"{name}-{item.id}.{EXTENSIONS[item.kind]}" for item in media]
-            for item, address in zip(media, pool.map(self.saved.address, names)):
-                if address:
-                    text = text.replace(json.dumps(item.url), json.dumps(address))
+            for item, address in zip(media, pool.map(partial(self.address, name), media)):
+                if not address:
+                    return None
+                text = text.replace(json.dumps(item.url), json.dumps(address))
         return json.loads(text)
+
+    def address(self, name: str, item: Media) -> str | None:
+        """The address of the saved file of the post whose files start with ``name``, else the file's link if that still
+        gives it, else None."""
+        saved = self.saved and self.saved.address(f"{name}-{item.id}.{EXTENSIONS[item.kind]}")
+        return saved or (item.url if live(item) else None)
 
     # Reading the feed
 

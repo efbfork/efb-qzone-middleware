@@ -1477,10 +1477,12 @@ def middleware(etm, monkeypatch, tmp_path, server):
     return QzoneMirrorMiddleware()
 
 
+SIZED = {"photourl": {"1": {"url": "https://m.qpic.cn/psc?/A/P6/b", "width": 640, "height": 480}}}
+FACES_TEXT = "原文" + "[em]e105[/em]" * 40  # over 500 characters, but far fewer that show
 ORIGINAL = {
     "cell_userinfo": {"user": {"uin": 10002, "nickname": "原作者"}},
-    "cell_summary": {"summary": "原文", "hasmore": 0},
-    "cell_pic": {"picdata": [clip(5), picture(6)], "uploadnum": 2},
+    "cell_summary": {"summary": f"：{FACES_TEXT}", "hasmore": 0},
+    "cell_pic": {"picdata": [clip(5), SIZED], "uploadnum": 2},
 }
 
 
@@ -1509,27 +1511,48 @@ def test_a_stored_post_is_given_in_the_shape_of_its_page_with_the_addresses_of_i
         "cell_summary": post["summary"],
         "cell_pic": {"picdata": pictures, "uploadnum": 4},
         "cell_video": {"videourl": address["v0.mp4"]},
-        "cell_original": ORIGINAL | {"cell_pic": {"picdata": [quoted, picture(6)], "uploadnum": 2}},
+        "cell_original": ORIGINAL
+        | {"cell_summary": {"summary": FACES_TEXT, "hasmore": 0}}
+        | {"cell_pic": {"picdata": [quoted, SIZED], "uploadnum": 2}},
     }
 
 
-@pytest.mark.parametrize(
-    "missing",
-    [
-        {"summary": {"summary": "开头", "hasmore": 1}},
-        {"pic": {"picdata": [picture(0)], "uploadnum": 2}},
-        {"original": ORIGINAL | {"cell_summary": {"summary": "开头", "hasmore": 1}}},
-        {"original": ORIGINAL | {"cell_pic": {"picdata": [picture(0)], "uploadnum": 2}}},
-        {"original": {"cell_summary": ORIGINAL["cell_summary"]}},
-    ],
-    ids=["text", "pictures", "original's text", "original's pictures", "original's author"],
-)
+MISSING = {
+    "text": {"summary": {"summary": "开头", "hasmore": 1}},
+    "pictures": {"pic": {"picdata": [picture(0)], "uploadnum": 2}},
+    "a picture's link": {"pic": {"picdata": [{"photourl": {}}], "uploadnum": 1}},
+    "original": {"original": None, "comm": A0["comm"] | {"ugckey": "10001_311_cut_", "orglikekey": "x"}},
+    "its author": {"original": {"cell_summary": ORIGINAL["cell_summary"]}},
+    "its content": {"original": {"cell_userinfo": ORIGINAL["cell_userinfo"]}},
+    "its text": {"original": ORIGINAL | {"cell_summary": {"summary": "：抱歉，此转发动态暂时无法查看。"}}},
+    "its text's end": {"original": ORIGINAL | {"cell_summary": {"summary": "：" + "字" * 490, "hasmore": 0}}},
+    "its pictures": {"original": ORIGINAL | {"cell_pic": {"picdata": [SIZED], "uploadnum": 2}}},
+    "its video, but for a still": {"original": ORIGINAL | {"cell_pic": {"picdata": [picture(0)], "uploadnum": 1}}},
+    "its video's link": {"original": ORIGINAL | {"cell_video": {"coverurl": {}}}},
+}
+
+
+@pytest.mark.parametrize("missing", MISSING.values(), ids=MISSING)
 def test_a_stored_post_that_is_not_whole_is_not_given(middleware, missing):
     both = [row(cell, 10001, "昵称A", 1, "转发", 1, original=ORIGINAL) for cell in ("whole", "cut")]
     Mirror.store([both[0], both[1] | missing])
     assert middleware.shared_post(10001, "whole")
     assert middleware.shared_post(10001, "cut") is None
     assert middleware.shared_post(10001, "unknown") is None
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [None, ("image/jpeg", b"stand-in", 8), ("image/gif\r\nretcode: -899", b"unknown", 7)],
+    ids=["dead link", "stand-in", "marked by QQ"],
+)
+def test_a_stored_post_is_not_given_if_a_file_is_neither_saved_nor_at_its_link(middleware, monkeypatch, answer):
+    monkeypatch.setattr(mirror_module, "STANDINS", {8: hashlib.sha256(b"stand-in").hexdigest()})
+    Mirror.store([row("e1", 10001, "昵称A", 1, "图", 1)])
+    assert middleware.shared_post(10001, "e1")
+    link = picture(0)["photourl"]["1"]["url"]
+    answer_downloads(monkeypatch, {link: answer} if answer else {})
+    assert middleware.shared_post(10001, "e1") is None
 
 
 def test_only_the_address_of_a_saved_file_gets_the_login(middleware, server):
