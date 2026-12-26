@@ -29,7 +29,7 @@ from efb_telegram_master.db import ChatAssoc, MsgLog, SlaveChatInfo, TopicAssoc,
 from efb_telegram_master.db_runtime import connection_scope
 from efb_telegram_master.message import ETMMsg
 from efb_telegram_master.outbound import RICH_MEDIA_KEY, DeliveryUncertainError, QueueRequest
-from ehforwarderbot import MsgType, coordinator, utils
+from ehforwarderbot import MsgType, coordinator
 from ehforwarderbot.chat import GroupChat
 from peewee import fn
 from PIL import Image
@@ -43,7 +43,6 @@ log = logging.getLogger(__name__)
 
 QQ_CHANNEL = "milkice.qq"
 SOURCE = "qzone.mirror"  # with a QQ number, the chat that ETM records a poster's posts under
-AHEAD = "ahead"  # the folder in the plugin's own one where another program can put saved files before they are needed
 START_DELAY = 60  # let ETM and the QQ client finish starting
 PAGE_DELAY = 10  # seconds between the pages of one pass; the feed is read with the user's own QQ login
 FETCHES = 4  # saved files of one post fetched at the same time
@@ -473,7 +472,7 @@ class Mirror:
         return None
 
     def saved_files(self, copies: ExitStack, post: QzonePost | None, media: list[Media]) -> dict[str, BinaryIO]:
-        """The post's saved pictures and videos, open, by media id. A file is named ``<sha256 of the post's
+        """Copies of the post's saved pictures and videos, by media id. A file is named ``<sha256 of the post's
         key>-<media id>``, with the ending .jpg for a picture of any type and .mp4 for a video, and lies in a folder
         named by the first two characters. If the server does not answer, the error goes up and the post waits."""
         if not (self.saved and post):
@@ -486,14 +485,8 @@ class Mirror:
             return {item.id: file for item, file in zip(media, files) if file}
 
     def copy(self, copies: ExitStack, name: str, helpers: ThreadPoolExecutor) -> BinaryIO | None:
-        """The saved file, open; None if there is none, or if it is too large to upload. It is the one in the folder AHEAD
-        or, if that cannot be opened, a copy from the server. The copy has no name on the disk, so that nothing is left
-        of it once it is closed or the process is killed."""
-        try:
-            file = copies.enter_context((utils.get_data_path(SOURCE) / AHEAD / name).open("rb"))
-            return file if file_size(file) <= self.max_upload else None
-        except OSError:  # as a rule there is no such file
-            pass
+        """A copy of the saved file; None if there is none, or if it is too large to upload. It has no name on the disk,
+        so that nothing is left of it once it is closed or the process is killed."""
         try:
             return self.fetch(copies, name, helpers)
         except NotThePart:
