@@ -1318,6 +1318,28 @@ def test_of_a_saved_file_too_large_to_upload_only_the_first_part_is_asked_for(et
     assert server.asked == 1
 
 
+def test_a_saved_file_that_was_brought_ahead_is_not_fetched_from_the_server(etm, monkeypatch, server):
+    post = row("h1", 11, "昵称", 1, "四张图", 4)
+    for number in range(4):
+        saved(server.folder, post, f"p{number}.jpg").write_bytes(b"server")
+    ahead = etm.path / "ahead"
+    ahead.mkdir()
+    names = [saved(server.folder, post, f"p{number}.jpg").name for number in range(4)]
+    (ahead / names[0]).write_bytes(b"ahead")
+    (ahead / f".{names[1]}.part").write_bytes(b"ah")
+    (ahead / names[2]).mkdir()  # cannot be read
+    (ahead / names[3]).write_bytes(bytes(41))  # too large to upload, as it would be on the server
+    answer_downloads(monkeypatch, {picture(3)["photourl"]["1"]["url"]: ("image/jpeg", b"linked", 6)})
+    monkeypatch.setattr(Mirror, "max_upload", 40, raising=False)
+    bot = FakeBot()
+    drain(start(etm, bot, FakeQQ({"": ([post], "")}), saved=server.saved))
+
+    files = {name: file.input_file_content for name, file in bot.sends[-1][-1].items()}
+    assert files == {"p0": b"ahead", "p1": b"server", "p2": b"server", "p3": b"linked"}
+    assert server.asked == 2
+    assert (ahead / names[0]).read_bytes() == b"ahead"
+
+
 def test_a_new_topic_is_saved_and_gets_its_first_message_10_seconds_later(etm, monkeypatch):
     bot, waits = FakeBot(), []
 
