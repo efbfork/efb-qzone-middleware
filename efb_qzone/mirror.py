@@ -62,6 +62,21 @@ MIN_GIF = 10 * 1024  # bytes; Telegram refuses a message that shows a smaller GI
 MAX_GIFS = 10  # animations in one message; Telegram takes no more uploaded GIFs from a bot in 5 minutes
 TOPIC_NAME_LIMIT = 128
 EXTENSIONS = {"photo": "jpg", "video": "mp4"}
+# What QQ (and one linked site) sends in place of a withdrawn picture or video, by size: its SHA-256. Such a file may have
+# been saved as the post's own.
+STANDINS = {
+    1197: "2651a493411f1d731858a89153113aaecf111438c08d47a58889bd8646e85058",
+    1547: "584d2926204e69a184c744c5e8065bb09a822066a343cbfeeb3cb1197dde6646",
+    1643: "fcd327e0e09e0264b7313bbb01abdc998f3a33a388d9bfd2117496ee9220517f",
+    1653: "472494d0d81f3ea4be16dad71a229d4fb75ca221ef184f01dea8d94ac8f99738",
+    2038: "b8c726a1c176d8ec3fd372b3afdc47ca0e8ff24f9e1a7048d13493da8d57c11d",
+    2687: "d04d77cd086dc04e3cbb38352fc2d304df8a627dc1cfb4911fe779584a79b188",
+    5093: "1b8214ac4449461450d94a808d42e658d6aaac13581554e6776a8e2b83d75125",
+    7728: "3277be5541e542c43752ac6538e910f2d35aaaf36b6dfb45be7e9428857d56ea",
+    12750: "416af8f6f0d5cabf66ce57f53dffe341465076a536243366f61960310092f4cb",
+    14286: "e06776cb9553c20dc18a9206bb1857a7127092207c9576486358a65e55a1daca",
+    249574: "38a47127d27d20dde78c0d76e29a0fda63ae3c3298a1ff23cefeaf1d7430ffa6",
+}
 
 
 def download(item: Media) -> bytes | None:
@@ -132,6 +147,21 @@ class Saved:
     user: str = ""
     password_file: str = ""  # holds the password, or a line QQIMG_WEBDAV_PASSWORD=<password>
 
+    @property
+    def folder(self) -> str:
+        """The start of every saved file's address."""
+        return f"{self.url.rstrip('/')}/"
+
+    def address(self, name: str) -> str | None:
+        """The address of the saved file, without the login; None if there is no such file or it is a stand-in."""
+        if (answer := self.open(name, 0)) is None:
+            return None
+        with answer:
+            standin = STANDINS.get(file_of(answer)[0])
+            if standin and hashlib.sha256(answer.read()).hexdigest() == standin:
+                return None
+        return f"{self.folder}{name[:2]}/{name}"
+
     def open(self, name: str, start: int | None = None) -> HTTPResponse | None:
         """The server's answer with the file, or None if it has the folder but no such file. If it does not answer, or
         answers with anything else, the error goes up. With ``start``, it is asked for only the PART bytes from there
@@ -148,16 +178,21 @@ class Saved:
         return None
 
     def request(self, method: str, path: str, start: int | None = None) -> HTTPResponse:
-        request = urllib.request.Request(f"{self.url.rstrip('/')}/{path}", method=method)
+        request = urllib.request.Request(f"{self.folder}{path}", method=method)
         if start is not None:
             request.add_header("Range", f"bytes={start}-{start + PART - 1}")
-        if self.user:
-            password = Path(self.password_file).expanduser().read_text("utf-8").strip()
-            if line := re.search(r"^QQIMG_WEBDAV_PASSWORD=(.*)$", password, re.MULTILINE):
-                password = line[1].strip().strip("'\"")
-            login = b64encode(f"{self.user}:{password}".encode()).decode()
-            request.add_unredirected_header("Authorization", f"Basic {login}")
+        for header, value in self.login().items():
+            request.add_unredirected_header(header, value)
         return urllib.request.urlopen(request, timeout=30)
+
+    def login(self) -> dict[str, str]:
+        """The request header with the login; none if the server asks for none."""
+        if not self.user:
+            return {}
+        password = Path(self.password_file).expanduser().read_text("utf-8").strip()
+        if line := re.search(r"^QQIMG_WEBDAV_PASSWORD=(.*)$", password, re.MULTILINE):
+            password = line[1].strip().strip("'\"")
+        return {"Authorization": f"Basic {b64encode(f'{self.user}:{password}'.encode()).decode()}"}
 
 
 class NotThePart(Exception):
@@ -176,6 +211,18 @@ def check_part(answer: HTTPResponse, start: int, size: int) -> None:
     given = answer.status, answer.headers.get("Content-Range"), answer.length
     if given != (206, f"bytes {start}-{end - 1}/{size}", end - start):
         raise NotThePart
+
+
+def whole(post: dict) -> bool:
+    """Whether nothing is missing in the post, given in the shape of its public page. The feed may cut a long text, give
+    only 9 of more pictures, and leave out who wrote the original."""
+    original = post.get("cell_original") or {}
+    for part in (post, original):
+        pic = part.get("cell_pic") or {}
+        fewer = len(pic.get("picdata") or []) < (pic.get("uploadnum") or 0)
+        if fewer or (part.get("cell_summary") or {}).get("hasmore"):
+            return False
+    return not original or bool(original.get("cell_userinfo"))
 
 
 def topic_name(nickname: str | None, uin: int) -> str:
@@ -218,6 +265,26 @@ class Mirror:
         if not self.stopped.is_set():
             self.stopped.set()
             self.handing_over.acquire(timeout=STOP_WAIT)
+
+    def shared_post(self, uin: int, post_id: str) -> dict | None:
+        """The stored post in the shape of its public page, with the addresses of the saved files in place of their links;
+        None if it is not stored or not whole. If the server of saved files does not answer, the error goes up."""
+        key = f"{uin}_311_{post_id}_"
+        with connection_scope(database):
+            raw = QzonePost.select(QzonePost.raw).where(QzonePost.key == key).scalar()
+        row = json.loads(raw or "{}")
+        post = {name if name.startswith("cell_") else f"cell_{name}": part for name, part in row.items()}
+        if not post or not whole(post):
+            return None
+        if not self.saved:
+            return post
+        media, name, text = render(row, {})[1], hashlib.sha256(key.encode()).hexdigest(), json.dumps(post)
+        with ThreadPoolExecutor(CONNECTIONS) as pool:
+            names = [f"{name}-{item.id}.{EXTENSIONS[item.kind]}" for item in media]
+            for item, address in zip(media, pool.map(self.saved.address, names)):
+                if address:
+                    text = text.replace(json.dumps(item.url), json.dumps(address))
+        return json.loads(text)
 
     # Reading the feed
 

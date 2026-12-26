@@ -22,11 +22,12 @@ log = logging.getLogger(__name__)
 
 
 class QzoneMirrorMiddleware(Middleware):
-    """Passes every message through unchanged; only starts and stops the mirror."""
+    """Passes every message through unchanged; starts and stops the mirror, and gives its stored posts to other modules."""
 
     middleware_id = ModuleID("qzone.mirror")
     middleware_name = "QQ Zone Mirror"
     __version__ = __version__
+    mirror: Mirror | None = None  # None: turned off
 
     def __init__(self, instance_id: InstanceID | None = None):
         super().__init__(instance_id)
@@ -51,6 +52,18 @@ class QzoneMirrorMiddleware(Middleware):
 
         coordinator.master.stop_polling = stop_polling
         threading.Thread(target=self.mirror.run, name="qzone mirror", daemon=True).start()
+
+    def shared_post(self, uin: int, post_id: str) -> dict | None:
+        """The stored post ``post_id`` of the QQ number ``uin`` in the shape in which QQ Zone's public page has it
+        (``cell_comm``, ``cell_summary``, ...), or None if it is not stored or something of it is missing. Its saved
+        pictures and videos have the address of the saved file, to be read with ``saved_headers``."""
+        return self.mirror and self.mirror.shared_post(uin, post_id)
+
+    def saved_headers(self, address: str) -> dict[str, str] | None:
+        """The request headers, with the login if there is one, for a saved file's address; None for any other address.
+        To be sent to that address only, not to one that it redirects to."""
+        saved = self.mirror and self.mirror.saved
+        return saved.login() if saved and address.startswith(saved.folder) else None
 
     def process_message(self, message: Message) -> Message | None:
         return message

@@ -1464,3 +1464,79 @@ def test_posts_go_on_if_nobody_knows_whether_the_first_message_arrived(etm, capl
     qq.pages = {"": ([row("p2", 11, "新昵称", 2, "说说"), *posts(11, 1)], "")}
     drain(start(etm, bot, qq))  # after a restart, with a new nickname
     assert [entry[0] for entry in bot.log] == ["topic", "send", "rename", "send"] and len(tries) == 2
+
+
+@pytest.fixture
+def middleware(etm, monkeypatch, tmp_path, server):
+    """The plugin as EFB loads it, set to the server of saved files. It neither reads the feed nor sends."""
+    monkeypatch.setattr(Mirror, "run", lambda self: None)
+    monkeypatch.setattr(coordinator, "master", Mock(spec=MasterChannel, bot_manager=None), raising=False)
+    monkeypatch.setenv("EFB_DATA_PATH", str(tmp_path))
+    login = f"saved_user: {server.saved.user}\nsaved_password_file: {server.saved.password_file}\n"
+    utils.get_config_path("qzone.mirror").write_text(f"chat: {CHAT}\nsaved_url: {server.saved.url}\n{login}")
+    return QzoneMirrorMiddleware()
+
+
+ORIGINAL = {
+    "cell_userinfo": {"user": {"uin": 10002, "nickname": "原作者"}},
+    "cell_summary": {"summary": "原文", "hasmore": 0},
+    "cell_pic": {"picdata": [clip(5), picture(6)], "uploadnum": 2},
+}
+
+
+def test_a_stored_post_is_given_in_the_shape_of_its_page_with_the_addresses_of_its_saved_files(
+    middleware, monkeypatch, server
+):
+    monkeypatch.setattr(mirror_module, "STANDINS", {8: hashlib.sha256(b"stand-in").hexdigest()})
+    post = row("e1", 10001, "昵称A", 1, "转发", 4, video=clip(4)["videodata"], original=ORIGINAL)
+    Mirror.store([post])
+    QzonePost.update(error="paused").execute()  # whether it is to be sent does not matter
+    address = {}
+    files = {"v0.mp4": b"video", "p0.jpg": b"picture", "p1.jpg": b"stand-in", "p2.jpg": b"as large", "o0.mp4": b"clip"}
+    for name, data in files.items():
+        file = saved(server.folder, post, name)
+        file.write_bytes(data)
+        address[name] = f"{server.saved.url}/{file.parent.name}/{file.name}"
+
+    pictures, quoted = [picture(number) for number in range(4)], clip(5)
+    pictures[0]["photourl"]["1"]["url"] = address["p0.jpg"]
+    pictures[2]["photourl"]["1"]["url"] = address["p2.jpg"]
+    quoted["videodata"]["videourl"] = address["o0.mp4"]
+    assert middleware.shared_post(10001, "e1") == {
+        "cell_comm": post["comm"],
+        "cell_userinfo": post["userinfo"],
+        "cell_id": post["id"],
+        "cell_summary": post["summary"],
+        "cell_pic": {"picdata": pictures, "uploadnum": 4},
+        "cell_video": {"videourl": address["v0.mp4"]},
+        "cell_original": ORIGINAL | {"cell_pic": {"picdata": [quoted, picture(6)], "uploadnum": 2}},
+    }
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        {"summary": {"summary": "开头", "hasmore": 1}},
+        {"pic": {"picdata": [picture(0)], "uploadnum": 2}},
+        {"original": ORIGINAL | {"cell_summary": {"summary": "开头", "hasmore": 1}}},
+        {"original": ORIGINAL | {"cell_pic": {"picdata": [picture(0)], "uploadnum": 2}}},
+        {"original": {"cell_summary": ORIGINAL["cell_summary"]}},
+    ],
+    ids=["text", "pictures", "original's text", "original's pictures", "original's author"],
+)
+def test_a_stored_post_that_is_not_whole_is_not_given(middleware, missing):
+    both = [row(cell, 10001, "昵称A", 1, "转发", 1, original=ORIGINAL) for cell in ("whole", "cut")]
+    Mirror.store([both[0], both[1] | missing])
+    assert middleware.shared_post(10001, "whole")
+    assert middleware.shared_post(10001, "cut") is None
+    assert middleware.shared_post(10001, "unknown") is None
+
+
+def test_only_the_address_of_a_saved_file_gets_the_login(middleware, server):
+    (server.folder / "aa").mkdir()
+    (server.folder / "aa" / "aa-v0.mp4").write_bytes(b"video")
+    address = f"{server.saved.url}/aa/aa-v0.mp4"
+    request = urllib.request.Request(address, headers=middleware.saved_headers(address))
+    assert urllib.request.urlopen(request, timeout=5).read() == b"video"
+    for other in (picture(0)["photourl"]["1"]["url"], f"{server.saved.url}-other/aa/aa-v0.mp4"):
+        assert middleware.saved_headers(other) is None
