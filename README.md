@@ -55,9 +55,11 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
 - A video is sent with its length and the width and height of its cover, as far as the feed has them.
   Without them Telegram shows large videos as a square.
 - For each message the plugin copies the saved files, 4 at a time, to unnamed temporary files, which are gone when ETM
-  has its own copy, and also when EFB stops or is killed. Where `/tmp` is in memory they take memory. What the plugin
-  downloads from QQ it keeps in memory, up to 50 MB a file. ETM keeps its copy on the disk until the message is sent, so
-  the disk needs room for the files of all posts that wait, for example after the first full read.
+  has its own copy, and also when EFB stops or is killed. A file over 1 MB is copied in parts, several at the same time,
+  if the server answers range requests; there are at most 8 connections to it. Where `/tmp` is in memory the files take
+  memory. What the plugin downloads from QQ it keeps in memory, up to 50 MB a file. ETM keeps its copy on the disk until
+  the message is sent, so the disk needs room for the files of all posts that wait, for example after the first full
+  read.
 - A picture that holds a video is sent as that video, from the saved file or else downloaded from its link. If neither
   works, its still picture is sent, which can be saved under the same place.
 - A post that Telegram refuses is held by ETM with its files and Telegram's reason, and the later posts go on. ETM's
