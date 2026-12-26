@@ -901,6 +901,29 @@ def test_a_dated_post_with_nothing_to_show_keeps_its_note():
     assert render(row("e1", 10001, "昵称A", 1), {}, dated=True) == (html, [])
 
 
+def test_links_are_asked_for_with_the_headers_of_a_browser_and_without_the_login(etm, monkeypatch, server):
+    asked, answer = [], urllib.request.urlopen
+
+    def ask(request, timeout):
+        asked.append(request)
+        return answer(request, timeout)
+
+    monkeypatch.setattr(urllib.request, "urlopen", ask)
+    post = row("m1", 10001, "昵称A", 1, "两张图", 2)
+    post["pic"]["picdata"][1]["photourl"]["1"]["url"] = "http://qqadapt.qpic.cn/P1"
+    mirror = start(etm, FakeBot(), FakeQQ({"": ([post], "")}), saved=server.saved)
+    drain(mirror)
+    assert mirror.shared_post(10001, "m1")
+
+    links = [request for request in asked if not request.full_url.startswith(server.saved.url)]
+    # The avatar once; each picture for the message, and again to see whether its link still works
+    assert sorted(request.type for request in links) == ["http"] * 2 + ["https"] * 3
+    browser = {name.capitalize(): value for name, value in mirror_module.BROWSER_HEADERS.items()}
+    without_https = {name: browser[name] for name in ("User-agent", "Accept-language")}
+    for request in links:
+        assert dict(request.header_items()) == (browser if request.type == "https" else without_https)
+
+
 def test_saved_files_are_sent_in_place_of_those_from_the_links(etm, monkeypatch, server):
     video = {"videourl": "https://photovideo.photo.qq.com/v.f20.mp4"}
     original = {
