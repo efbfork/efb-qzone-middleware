@@ -79,12 +79,29 @@ STANDINS = {
     249574: "38a47127d27d20dde78c0d76e29a0fda63ae3c3298a1ff23cefeaf1d7430ffa6",
 }
 
+# What Chrome on an Android phone sends with every web request. The "Not)A;Brand" part and the order of the three names
+# go with the version: Chromium computes them from it (GenerateBrandVersionList in user_agent_utils.cc).
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/160.0.0.0 Mobile Safari/537.36",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "sec-ch-ua": '"Chromium";v="160", "Google Chrome";v="160", "Not)A;Brand";v="99"',
+    "sec-ch-ua-mobile": "?1",
+    "sec-ch-ua-platform": '"Android"',
+}
+
+
+def open_link(url: str, timeout: int) -> HTTPResponse:
+    """The answer to a request with BROWSER_HEADERS. Like the browser, it sends the sec-ch-ua ones only over https."""
+    https = url.startswith("https:")
+    headers = {name: value for name, value in BROWSER_HEADERS.items() if https or not name.startswith("sec-")}
+    return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout)
+
 
 def download(item: Media) -> bytes | None:
     """The picture or video from its link, or None. urllib rather than httpx, which logs every URL it fetches."""
     try:
-        request = urllib.request.Request(item.url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(request, timeout=60) as response:
+        with open_link(item.url, timeout=60) as response:
             data = response.read(MAX_DOWNLOAD + 1)
             if response.status != 200 or response.length or not 0 < len(data) <= MAX_DOWNLOAD:
                 raise ValueError("not a whole file")  # length: announced, but not read
@@ -105,8 +122,7 @@ def standin(answer: HTTPResponse) -> bool:
 def live(item: Media) -> bool:
     """Whether the link still gives the picture or video. QQ marks most of what it sends in place of one as "retcode"."""
     try:
-        request = urllib.request.Request(item.url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(request, timeout=10) as answer:
+        with open_link(item.url, timeout=10) as answer:
             return not (answer.headers["retcode"] or standin(answer))
     except Exception:  # noqa: BLE001 - whatever is wrong with it, it does not give the file
         return False
