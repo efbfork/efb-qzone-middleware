@@ -59,6 +59,12 @@ class QzoneMirrorMiddleware(Middleware):
         pictures and videos have the address of the saved file, to be read with ``saved_headers``."""
         return self.mirror and self.mirror.shared_post(uin, post_id)
 
+    def keep_shared_post(self, page: dict) -> None:
+        """Store a post that was read from QQ Zone's public page, given as the page has it (``cell_comm``, ...), for
+        ``shared_post``. One that is stored already stays as it is. The mirror sends it only once the feed gives it."""
+        if self.mirror:
+            self.mirror.keep_shared_post(page)
+
     def saved_headers(self, address: str) -> dict[str, str] | None:
         """The request headers, with the login if there is one, for a saved file's address; None for any other address.
         To be sent to that address only, not to one that it redirects to."""

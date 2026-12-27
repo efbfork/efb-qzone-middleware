@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from efb_telegram_master.db import BaseModel, database
 from efb_telegram_master.db_runtime import current_schema
-from peewee import AutoField, BigIntegerField, BooleanField, IntegerField, TextField
+from peewee import SQL, AutoField, BigIntegerField, BooleanField, IntegerField, TextField
 from playhouse.migrate import SchemaMigrator, migrate
 
 
 class QzonePost(BaseModel):
-    """One row of the friend feed, as the feed returned it."""
+    """One row of the friend feed, as the feed returned it, or a shared post in the same shape."""
 
     id = AutoField()
     key = TextField(unique=True)  # comm.ugckey
@@ -19,6 +19,7 @@ class QzonePost(BaseModel):
     message_id = BigIntegerField(null=True)  # 0 once ETM has the post; ETM's message log has the message's ID
     error = TextField(null=True)  # why it was left out
     dated = BooleanField(null=True)  # the message starts with the post's time; None: not sent
+    source = TextField(constraints=[SQL("DEFAULT 'feed'")])  # "share": from a share, not sent until the feed has it
 
     class Meta:
         table_name = "qzone_post"
