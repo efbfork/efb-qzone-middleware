@@ -31,7 +31,7 @@ from efb_telegram_master.message import ETMMsg
 from efb_telegram_master.outbound import RICH_MEDIA_KEY, DeliveryUncertainError, QueueRequest
 from ehforwarderbot import MsgType, coordinator
 from ehforwarderbot.chat import GroupChat
-from peewee import fn
+from peewee import EXCLUDED, fn
 from PIL import Image
 from telegram import InputFile, InputMedia, InputMediaAnimation, InputMediaDocument, InputMediaPhoto, InputMediaVideo
 from telegram.error import BadRequest
@@ -337,6 +337,13 @@ class Mirror:
                 text = text.replace(json.dumps(item.url), json.dumps(address))
         return json.loads(text)
 
+    def keep_shared_post(self, page: dict) -> None:
+        """Store the post of a public page for ``shared_post``, unless it is stored already or the page has no key."""
+        row = {name.removeprefix("cell_"): part for name, part in page.items()}
+        if (row.get("comm") or {}).get("ugckey"):
+            with connection_scope(database):
+                self.store([row], "share")
+
     def address(self, name: str, item: Media) -> str | None:
         """The address of the saved file of the post whose files start with ``name``, else the file's link if that still
         gives it, else None."""
@@ -379,7 +386,8 @@ class Mirror:
             state = QzoneFetch.get_by_id(1)
             if state.cursor is None:
                 state.cursor = ""
-                state.stop_at = QzonePost.select(fn.MAX(QzonePost.time)).scalar() if state.backfilled else None
+                newest = QzonePost.select(fn.MAX(QzonePost.time)).where(QzonePost.source == "feed")
+                state.stop_at = newest.scalar() if state.backfilled else None
         answer = self.feed(state.cursor)
         data = answer.get("data") if answer.get("code") == 0 else None
         if not isinstance(data, dict):
@@ -423,16 +431,23 @@ class Mirror:
             state.save()
 
     @staticmethod
-    def store(rows: list[dict]) -> None:
-        records = []
+    def store(rows: list[dict], source: str = "feed") -> None:
+        """Store the posts that are not stored yet. One that is there from a share becomes the feed's when the feed gives
+        it, as if it were new."""
+        records = {}  # by key: PostgreSQL does not update a row twice in one statement
         for row in rows:
             key = row["comm"].get("ugckey") or row["comm"].get("feedskey")
             uin = ((row.get("userinfo") or {}).get("user") or {}).get("uin")
             if key and uin:
                 raw = json.dumps(row, ensure_ascii=False)
-                records.append({"key": key, "uin": uin, "time": row["comm"]["time"], "raw": raw})
+                record = {"key": key, "uin": uin, "time": row["comm"]["time"], "raw": raw, "source": source}
+                records.setdefault(key, record)
         if records:
-            QzonePost.insert_many(records).on_conflict_ignore().execute()
+            QzonePost.insert_many(list(records.values())).on_conflict(
+                conflict_target=[QzonePost.key],
+                preserve=[QzonePost.uin, QzonePost.time, QzonePost.raw, QzonePost.source, QzonePost.error],
+                where=(QzonePost.source == "share") & (EXCLUDED.source == "feed"),
+            ).execute()
 
     @staticmethod
     def log_backfill(reason: str) -> None:
@@ -466,7 +481,8 @@ class Mirror:
         with connection_scope(database):
             post = (
                 QzonePost.select()
-                .where(QzonePost.message_id.is_null(), QzonePost.error.is_null(), fn.EXISTS(idle))
+                .where(QzonePost.source == "feed", QzonePost.message_id.is_null(), QzonePost.error.is_null())
+                .where(fn.EXISTS(idle))
                 .order_by(QzonePost.time, QzonePost.id.desc())  # a page lists newest first
                 .first()
             )

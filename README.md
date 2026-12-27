@@ -85,6 +85,11 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   the link still gives the file. If it does not, the answer is `None`.
   `saved_headers(address)` returns the request headers with the login for the address of a saved file, and `None` for any
   other address. Both only read.
+- `keep_shared_post(page)` stores a post that another module has read from its public page, so that `shared_post` can
+  give it next time. `page` is the page's data (`cell_comm`, `cell_summary` and so on). A post that is stored already
+  stays as it is, and a page without `cell_comm.ugckey` is not stored. The mirror treats such a post as one that it has
+  not read yet: it is not sent, and reading does not stop at it. When the feed gives the post, the feed's version
+  replaces the stored one, and the post is sent like any other.
 - Every message the plugin bridges passes through unchanged.
 
 ## Requirements
@@ -152,15 +157,20 @@ database.
 
 | Table | Holds |
 |---|---|
-| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id`: 0 once ETM has it (older versions put the ID of the message here), `error`: why it was left out (a post with any text here is not handed over), `dated`: whether its message starts with its time |
+| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id`: 0 once ETM has it (older versions put the ID of the message here), `error`: why it was left out (a post with any text here is not handed over), `dated`: whether its message starts with its time, `source`: `feed`, or `share` for a post from `keep_shared_post` that the feed has not given yet |
 | `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `refused`: the nickname Telegram refused as the name, `intro_id`, the pinned first message (0 if it is not known whether it arrived), and `pinned` once Telegram has answered the pin |
 | `qzone_fetch` | One row: the saved `cursor` and `stop_at` of the read under way, and `backfilled` once the first full read is done |
 
 The plugin creates the tables on start if they are missing (and adds the columns `dated` and `refused` to older ones).
+It does not add `source`, and neither reads nor sends without it. If your table is older, add it before you update:
+`ALTER TABLE qzone_post ADD COLUMN source TEXT NOT NULL DEFAULT 'feed';`
+
 With EFB stopped you can:
 
 - send the posts that were left out: `UPDATE qzone_post SET error = NULL WHERE message_id IS NULL;`
 - end the first full read where it is: `UPDATE qzone_fetch SET backfilled = TRUE, cursor = NULL, stop_at = NULL;`
+- go back to a version without `source`, which would send the shared posts too: first
+  `DELETE FROM qzone_post WHERE source = 'share';`
 - move a poster to a new topic (for example after deleting theirs): `DELETE FROM qzone_author WHERE uin = <QQ number>;`
   Posts that ETM has already keep the old topic.
 
