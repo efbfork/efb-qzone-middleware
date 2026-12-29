@@ -36,10 +36,11 @@ from peewee import EXCLUDED, Database, fn
 from PIL import Image
 from PIL.GifImagePlugin import GifImageFile
 from telegram import InputFile, InputMedia, InputMediaAnimation, InputMediaDocument, InputMediaPhoto, InputMediaVideo
+from telegram import Message as TelegramMessage
 from telegram.error import BadRequest
 
 from .models import QzoneAuthor, QzoneFetch, QzonePost, create_tables
-from .render import STAND_INS, TOKEN_RE, Media, face_html, render, render_intro
+from .render import STAND_INS, TOKEN_RE, Faces, Json, Media, face_html, render, render_intro
 
 if TYPE_CHECKING:
     from efb_telegram_master import TelegramChannel
@@ -100,13 +101,15 @@ BROWSER_HEADERS = {
 # ETM's database is a peewee proxy, which forwards every call to the Database that ETM opens.
 DB = cast(Database, database)
 
+Build = partial[tuple[str, list[Media]]]  # render or render_intro with a post's or a topic's values
+
 
 class QQClient(Protocol):
     """What the mirror uses of the QQ plugin's client."""
 
     loop: asyncio.AbstractEventLoop
 
-    def qq_face_map(self) -> dict[int, dict[str, str]]: ...
+    def qq_face_map(self) -> Faces: ...
 
     async def coolq_api_query(self, func_name: str, /, **params: str) -> Any: ...  # the action's JSON answer
 
@@ -267,7 +270,7 @@ def check_part(answer: HTTPResponse, start: int, size: int) -> None:
         raise NotThePart
 
 
-def whole(post: dict) -> bool:
+def whole(post: Json) -> bool:
     """Whether nothing is missing in the post, given in the shape of its public page. The feed may cut a long text, give
     only 9 of more pictures, show the original's video as a still picture without a size, and leave out the original, its
     author or its content."""
@@ -342,7 +345,7 @@ class Mirror:
             self.stopped.set()
             self.handing_over.acquire(timeout=STOP_WAIT)
 
-    def shared_post(self, uin: int, post_id: str) -> dict | None:
+    def shared_post(self, uin: int, post_id: str) -> Json | None:
         """The stored post in the shape of its public page, with the addresses of the saved files in place of their links;
         None if it is not stored or not whole, or if a file is not saved and its link does not give it any more. If the
         server of saved files does not answer, the error goes up."""
@@ -369,7 +372,7 @@ class Mirror:
                 text = text.replace(json.dumps(item.url), json.dumps(address))
         return json.loads(text)
 
-    def keep_shared_post(self, page: dict) -> None:
+    def keep_shared_post(self, page: Json) -> None:
         """Store the post of a public page for ``shared_post``, unless it is stored already or the page has no key."""
         row = {name.removeprefix("cell_"): part for name, part in page.items()}
         if (row.get("comm") or {}).get("ugckey"):
@@ -394,7 +397,7 @@ class Mirror:
             if self.stopped.wait(PAGE_DELAY if more else self.poll_interval):
                 return
 
-    def feed(self, cursor: str) -> dict:
+    def feed(self, cursor: str) -> Json:
         """The QQ client's answer for one page. A read that fails in the client comes back as a failed answer, so
         that it counts like a refusal; a client that is not logged in does not try, and raises."""
         query = self.qq.coolq_api_query("get_qzone_feeds", attach_info=cursor)
@@ -445,7 +448,7 @@ class Mirror:
             state.save()
         return ended is None
 
-    def refused(self, state: QzoneFetch, answer: dict) -> None:
+    def refused(self, state: QzoneFetch, answer: Json) -> None:
         """Give up a saved page refused or failed MAX_REFUSALS times in a row: the first pass ends there, a later pass
         reads again from the newest post down to the same stored post. If QQ Zone asks for a login, the page is only
         read again later: the QQ client gets a new login from the user, and until then it does not ask QQ Zone."""
@@ -466,7 +469,7 @@ class Mirror:
             state.save()
 
     @staticmethod
-    def store(rows: list[dict], source: str = "feed") -> None:
+    def store(rows: list[Json], source: str = "feed") -> None:
         """Store the posts that are not stored yet. One that is there from a share becomes the feed's when the feed gives
         it, as if it were new."""
         records = {}  # by key: PostgreSQL does not update a row twice in one statement
@@ -612,7 +615,7 @@ class Mirror:
         with connection_scope(DB):
             author.save()
 
-    def hand_over_intro(self, author: QzoneAuthor, name: str, **place: int) -> Future:
+    def hand_over_intro(self, author: QzoneAuthor, name: str, **place: int) -> Future[TelegramMessage]:
         build = partial(render_intro, author.uin, name, self.chat_link(author.uin))
         return self.hand_over(author, build, None, _required_sender_bot_id="__main__", **place)
 
@@ -662,7 +665,7 @@ class Mirror:
         others = CONNECTIONS - min(FETCHES, len(media))  # each file has a connection of its own
         with ThreadPoolExecutor(others) as helpers, ThreadPoolExecutor(FETCHES) as pool:
             names = [f"{name}-{item.id}.{EXTENSIONS[item.kind]}" for item in media]
-            files = pool.map(lambda name: self.copy(copies, name, helpers), names)
+            files = pool.map(partial(self.copy, copies, helpers=helpers), names)
             return {item.id: file for item, file in zip(media, files) if file}
 
     def copy(self, copies: ExitStack, name: str, helpers: ThreadPoolExecutor) -> BinaryIO | None:
@@ -728,7 +731,7 @@ class Mirror:
         return file
 
     def collect(
-        self, name: str, build: partial, copies: ExitStack, post: QzonePost | None
+        self, name: str, build: Build, copies: ExitStack, post: QzonePost | None
     ) -> tuple[str, list[InputMedia]]:
         """The HTML and its files: the saved ones, or else from their links. A file that cannot be had, or that is too
         large together with the others, is left out; for a video from among the pictures its still picture is taken."""
@@ -759,7 +762,9 @@ class Mirror:
         # build leaves out the dropped ones, which are those without a file
         return html, [cast(InputMedia, files[item.id]) for item in media]
 
-    def hand_over(self, author: QzoneAuthor, build: partial, post: QzonePost | None = None, **place) -> Future:
+    def hand_over(
+        self, author: QzoneAuthor, build: Build, post: QzonePost | None = None, **place: int | str
+    ) -> Future[TelegramMessage]:
         """Put a post or the first message of a topic into ETM's queue, or an edit if ``place`` is a message. ETM sends
         the messages of a topic one after the other, picks the bot for each unless ``place`` names one, and holds one
         that Telegram refuses. The result is Telegram's answer; nobody waits for that to a post."""

@@ -8,8 +8,12 @@ import re
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
+from typing import Any
 
 from efb_telegram_master.outbound import RICH_MEDIA_SLOT
+
+Json = dict[str, Any]  # an object of QQ Zone's JSON: a feed row, or a part of one
+Faces = dict[int, dict[str, str]]  # the QQ plugin's custom emoji, by QQ face id
 
 # Qzone face code -> [QQ face id, or the emoji itself, and the face's name], from koishijs/QFace.
 FACES: dict[str, list[str]] = json.loads(Path(__file__).with_name("qzone_faces.json").read_text("utf-8"))
@@ -39,9 +43,10 @@ class Media:
     duration: int = 0  # a video's length in seconds; 0 when the feed does not know it
 
 
-def text_html(text: str, faces: dict) -> str:
+def text_html(text: str, faces: Faces) -> str:
     """Escape ``text`` and turn its faces and @-mentions into emoji and bold names."""
-    out, position = [], 0
+    out: list[str] = []
+    position = 0
     for match in TOKEN_RE.finditer(text):
         out.append(escape(text[position : match.start()]))
         if match["code"]:
@@ -53,7 +58,7 @@ def text_html(text: str, faces: dict) -> str:
     return "".join(out).replace("\n", "<br/>")
 
 
-def face_html(code: str, faces: dict) -> str:
+def face_html(code: str, faces: Faces) -> str:
     """The bridge's custom emoji for a QQ face, else its emoji or name."""
     face, name = FACES.get(code, (None, "[表情]"))
     if face is None:
@@ -66,7 +71,7 @@ def face_html(code: str, faces: dict) -> str:
     return f'<tg-emoji emoji-id="{escape(custom["custom_emoji_id"])}">{custom["emoji"]}</tg-emoji>'
 
 
-def videos(media_id: str, data: dict | None, still: bool = False) -> list[Media]:
+def videos(media_id: str, data: Json | None, still: bool = False) -> list[Media]:
     """The video, if there is one. The feed does not have its size, but that of its cover, which has the same shape."""
     if not data or not (url := data.get("videourl")):
         return []
@@ -75,18 +80,18 @@ def videos(media_id: str, data: dict | None, still: bool = False) -> list[Media]
     return [Media(media_id, "video", url, size, still, round((data.get("videotime") or 0) / 1000))]
 
 
-def photos(picdata, prefix: str, stills: frozenset[str]) -> list[Media]:
+def photos(picdata: list[Json] | Json | None, prefix: str, stills: frozenset[str]) -> list[Media]:
     """The pictures. One that holds a video gives the video, or its still picture if its id is in ``stills``."""
     if isinstance(picdata, dict):  # a share card has one picture
         picdata = [picdata]
-    items = []
+    items: list[Media] = []
     for photo in picdata or []:
         sizes = photo.get("photourl") or {}
         full = sizes.get("1") or sizes.get("0") or {}  # "1" is full size on m.qpic.cn
         if url := full.get("url"):
             size = (full.get("width") or 0, full.get("height") or 0)
             item = Media(f"{prefix}{len(items)}", "photo", url, size)
-            video = [] if item.id in stills else videos(item.id, photo.get("videodata"), still=True)
+            video: list[Media] = [] if item.id in stills else videos(item.id, photo.get("videodata"), still=True)
             items += video or [item]
     return items
 
@@ -110,7 +115,7 @@ def link_html(key: str | None) -> str:
     return f' <a href="https://{link[1]}">查看原动态</a>' if link else ""
 
 
-def more_html(pic: dict | None, key: str | None) -> str:
+def more_html(pic: Json | None, key: str | None) -> str:
     """The feed gives at most 9 pictures; say so when the post has more, with a link to it."""
     shown, total = len((pic or {}).get("picdata") or []), (pic or {}).get("uploadnum") or 0
     if total <= shown:
@@ -119,8 +124,8 @@ def more_html(pic: dict | None, key: str | None) -> str:
 
 
 def render(
-    post: dict,
-    faces: dict,
+    post: Json,
+    faces: Faces,
     dated: bool = False,
     dropped: frozenset[str] = frozenset(),
     stills: frozenset[str] = frozenset(),

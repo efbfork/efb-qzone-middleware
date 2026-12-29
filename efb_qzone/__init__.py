@@ -16,6 +16,7 @@ from ehforwarderbot.types import InstanceID, ModuleID
 from ruamel.yaml import YAML
 
 from .mirror import Mirror, Saved
+from .render import Json
 
 if TYPE_CHECKING:
     from efb_telegram_master import TelegramChannel
@@ -55,16 +56,17 @@ class QzoneMirrorMiddleware(Middleware):
             finally:
                 stop_master()
 
-        master.stop_polling = stop_polling
+        # replacing this one object's method is the point
+        master.stop_polling = stop_polling  # pyrefly: ignore[method-assign]
         threading.Thread(target=mirror.run, name="qzone mirror", daemon=True).start()
 
-    def shared_post(self, uin: int, post_id: str) -> dict | None:
+    def shared_post(self, uin: int, post_id: str) -> Json | None:
         """The stored post ``post_id`` of the QQ number ``uin`` in the shape in which QQ Zone's public page has it
         (``cell_comm``, ``cell_summary``, ...), or None if it is not stored or something of it is missing. Its saved
         pictures and videos have the address of the saved file, to be read with ``saved_headers``."""
         return self.mirror.shared_post(uin, post_id) if self.mirror else None
 
-    def keep_shared_post(self, page: dict) -> None:
+    def keep_shared_post(self, page: Json) -> None:
         """Store a post that was read from QQ Zone's public page, given as the page has it (``cell_comm``, ...), for
         ``shared_post``. One that is stored already stays as it is. The mirror sends it only once the feed gives it."""
         if self.mirror:
