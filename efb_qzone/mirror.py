@@ -726,7 +726,8 @@ class Mirror:
         context = None
         if post:  # so that ETM records it in its message log
             chat, to = GroupChat(module_id=SOURCE, uid=str(author.uin), with_self=False), self.bot_manager.channel
-            message = ETMMsg(uid=post.key, text="", chat=chat, author=chat, type=MsgType.Text, deliver_to=to)
+            poster = chat.add_member(name="", uid=chat.uid)  # ETM can read back only a message whose author is a member
+            message = ETMMsg(uid=post.key, text="", chat=chat, author=poster, type=MsgType.Text, deliver_to=to)
             context = QueuedDbLogContext(message)
         with ExitStack() as copies:  # ETM makes its own copies of the files
             html, files = self.collect(name, build, copies, post)
