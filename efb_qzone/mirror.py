@@ -63,9 +63,6 @@ MAX_GIFS = 10  # animations in one message; Telegram takes no more uploaded GIFs
 TOPIC_NAME_LIMIT = 128
 EXTENSIONS = {"photo": "jpg", "video": "mp4"}
 CUT = 490  # characters shown; the feed cuts the text of an original near 500 and does not say so
-LOGIN_ALERT = (
-    "QQ 空间要求重新登录，已停止读取好友的新动态。请先重启 QQ 客户端，再重启 EFB，之后会从停下的地方继续读取。"
-)
 # What QQ (and one linked site) sends in place of a withdrawn picture or video, by size: its SHA-256. Such a file may have
 # been saved as the post's own.
 STANDINS = {
@@ -228,10 +225,6 @@ class Saved:
         return {"Authorization": f"Basic {b64encode(f'{self.user}:{password}'.encode()).decode()}"}
 
 
-class LoginAsked(Exception):
-    """QQ Zone has answered a read of the feed by asking for a login."""
-
-
 class NotThePart(Exception):
     """The server of saved files has not answered with the part of the file that it was asked for."""
 
@@ -363,10 +356,6 @@ class Mirror:
         while True:
             try:
                 more = self.fetch_page()
-            except LoginAsked:
-                log.warning("QQ Zone asks for a login; the feed is not read again until EFB's next start")
-                self.qq.deliver_alert_to_master(LOGIN_ALERT)
-                return
             except Exception:  # the QQ client is offline or restarting: try again later
                 log.warning("QQ Zone feed could not be read", exc_info=True)
                 more = False
@@ -426,11 +415,12 @@ class Mirror:
 
     def refused(self, state: QzoneFetch, answer: dict) -> None:
         """Give up a saved page refused or failed MAX_REFUSALS times in a row: the first pass ends there, a later pass
-        reads again from the newest post down to the same stored post. If QQ Zone asks for a login, raise LoginAsked."""
-        self.refusals += 1
+        reads again from the newest post down to the same stored post. If QQ Zone asks for a login, the page is only
+        read again later: the QQ client gets a new login from the user, and until then it does not ask QQ Zone."""
         log.warning("QQ Zone feed page could not be read (%s: %s)", answer.get("code"), answer.get("message"))
         if answer.get("code") == -3000 or "登录" in (answer.get("message") or ""):
-            raise LoginAsked
+            return
+        self.refusals += 1
         if not state.cursor or self.refusals < MAX_REFUSALS:
             return
         self.refusals = 0
