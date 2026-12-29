@@ -106,7 +106,6 @@ class FakeQQ:
     def __init__(self, pages: dict[str, tuple[list[dict], str] | Exception]):
         self.pages, self.calls, self.online = pages, [], True
         self.refusals: list[dict] = []  # QQ Zone's next answers, before those in ``pages``
-        self.alerts: list[str] = []
         self.loop = asyncio.new_event_loop()
         threading.Thread(target=self.loop.run_forever, daemon=True).start()
 
@@ -131,9 +130,6 @@ class FakeQQ:
 
     def qq_face_map(self) -> dict:
         return FACES
-
-    def deliver_alert_to_master(self, message: str) -> None:
-        self.alerts.append(message)
 
 
 class FakeBot:
@@ -632,23 +628,21 @@ def test_a_saved_page_that_keeps_failing_is_read_again_from_the_newest_post(etm,
 
 
 @pytest.mark.parametrize("login", [{"code": -3000, "message": ""}, {"code": -1, "message": "请先登录"}])
-def test_reading_stops_at_a_login_answer_and_the_user_is_told_once(etm, login):
-    bot, qq = FakeBot(), FakeQQ({"": ([A2], "")})
+def test_reading_goes_on_from_the_same_page_after_a_new_login(etm, login):
+    bot, qq = FakeBot(), FakeQQ({"": ([A2], "c2"), "c2": ([A0], "")})
     mirror = start(etm, bot, qq)
-    mirror.fetch_page()
-    qq.refusals = [{"code": -11015, "message": "系统繁忙"}, login]
-    mirror.stopped = SimpleNamespace(wait=lambda delay: len(qq.calls) > 5)  # ends a loop that goes on
+    drain(mirror)
+    qq.pages = {"": ([B3], "c3"), "c3": ([A2], "")}
+    assert mirror.fetch_page()
+    qq.calls.clear()
+    asked = mirror_module.MAX_REFUSALS + 1  # a refused login does not give up the page
+    qq.refusals = [login] * asked
+    mirror.stopped = SimpleNamespace(wait=lambda delay: len(qq.calls) > asked)
 
     mirror.fetch_loop()
-    assert len(qq.calls) == 3  # the page, then on after the busy answer, but not after the login answer
-    assert qq.alerts == [mirror_module.LOGIN_ALERT]
-
-    run_send_loop(mirror)  # the stored post is still sent
-    assert sent_texts(bot) == ["A 的第二条"]
-
-    qq.pages = {"": ([B3, A2], "")}
-    drain(start(etm, bot, qq))  # after a restart
-    assert sent_texts(bot) == ["A 的第二条", "B 的说说"]
+    assert qq.calls == ["c3"] * (asked + 1)
+    run_send_loop(mirror)
+    assert sent_texts(bot) == ["A 的第一条", "A 的第二条", "B 的说说"]
 
 
 def test_a_pin_that_times_out_is_tried_again_before_the_post(etm):
