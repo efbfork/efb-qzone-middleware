@@ -8,11 +8,20 @@ license = "MIT"
 # Also needs efb-telegram-master (the Ovler-Young fork, see README); it is not on PyPI in that form.
 dependencies = ["ehforwarderbot>=2.1.1", "ruamel.yaml"]
 
-[project.optional-dependencies]
-tests = ["pytest"]
-
 [project.entry-points."ehforwarderbot.middleware"]
 "qzone.mirror" = "efb_qzone:QzoneMirrorMiddleware"
+
+[dependency-groups]
+dev = [
+    "efb-telegram-master",  # the plugin uses its database, queue and message classes
+    "httpx",
+    "pyrefly==1.5.3",
+    "pytest",
+    "setuptools<82",  # ehforwarderbot imports pkg_resources, which setuptools 82 dropped
+]
+
+[tool.uv.sources]
+efb-telegram-master = { git = "https://github.com/Ovler-Young/efb-telegram-master", branch = "dev" }
 
 [build-system]
 requires = ["setuptools>=77"]
@@ -27,3 +36,12 @@ efb_qzone = ["qzone_faces.json"]
 [tool.ruff]
 line-length = 120
 target-version = "py310"
+
+[tool.pyrefly]
+python-version = "3.12"  # where the server is going; the code still has to run on 3.10
+project-includes = ["efb_qzone", "tests"]
+
+# Tests hand stand-ins to typed code on purpose; "basic" still finds names, imports and syntax that are wrong.
+[[tool.pyrefly.sub-config]]
+matches = "tests/**"
+preset = "basic"

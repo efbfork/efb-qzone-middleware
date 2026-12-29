@@ -68,7 +68,7 @@ def face_html(code: str, faces: dict) -> str:
 
 def videos(media_id: str, data: dict | None, still: bool = False) -> list[Media]:
     """The video, if there is one. The feed does not have its size, but that of its cover, which has the same shape."""
-    if not (url := (data or {}).get("videourl")):
+    if not data or not (url := data.get("videourl")):
         return []
     cover = (data.get("coverurl") or {}).get("1") or {}
     size = (cover.get("width") or 0, cover.get("height") or 0)

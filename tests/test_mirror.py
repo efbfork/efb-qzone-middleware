@@ -119,9 +119,10 @@ class FakeQQ:
             return self.refusals.pop(0)
         if attach_info not in self.pages:  # QQ Zone refuses a page it no longer knows
             return {"ret": 0, "code": -10001, "message": "refused", "data": {}}
-        if isinstance(self.pages[attach_info], Exception):
-            raise self.pages[attach_info]
-        rows, cursor = self.pages[attach_info]
+        page = self.pages[attach_info]
+        if isinstance(page, Exception):
+            raise page
+        rows, cursor = page
         return {
             "ret": 0,
             "code": 0,

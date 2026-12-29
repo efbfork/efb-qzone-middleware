@@ -21,7 +21,7 @@ from http.client import HTTPResponse
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryFile
-from typing import BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, cast
 from urllib.error import HTTPError
 
 from efb_telegram_master.bot_manager import QueuedDbLogContext
@@ -31,18 +31,24 @@ from efb_telegram_master.message import ETMMsg
 from efb_telegram_master.outbound import RICH_MEDIA_KEY, DeliveryUncertainError, QueueRequest
 from ehforwarderbot import MsgType, coordinator
 from ehforwarderbot.chat import GroupChat
-from peewee import EXCLUDED, fn
+from ehforwarderbot.types import ChatID, MessageID, ModuleID
+from peewee import EXCLUDED, Database, fn
 from PIL import Image
+from PIL.GifImagePlugin import GifImageFile
 from telegram import InputFile, InputMedia, InputMediaAnimation, InputMediaDocument, InputMediaPhoto, InputMediaVideo
 from telegram.error import BadRequest
 
 from .models import QzoneAuthor, QzoneFetch, QzonePost, create_tables
 from .render import STAND_INS, TOKEN_RE, Media, face_html, render, render_intro
 
+if TYPE_CHECKING:
+    from efb_telegram_master import TelegramChannel
+    from efb_telegram_master.bot_manager import TelegramBotManager
+
 log = logging.getLogger(__name__)
 
-QQ_CHANNEL = "milkice.qq"
-SOURCE = "qzone.mirror"  # with a QQ number, the chat that ETM records a poster's posts under
+QQ_CHANNEL = ModuleID("milkice.qq")
+SOURCE = ModuleID("qzone.mirror")  # with a QQ number, the chat that ETM records a poster's posts under
 START_DELAY = 60  # let ETM and the QQ client finish starting
 PAGE_DELAY = 10  # seconds between the pages of one pass; the feed is read with the user's own QQ login
 FETCHES = 4  # saved files of one post fetched at the same time
@@ -89,6 +95,24 @@ BROWSER_HEADERS = {
     "sec-ch-ua-mobile": "?1",
     "sec-ch-ua-platform": '"Android"',
 }
+
+
+# ETM's database is a peewee proxy, which forwards every call to the Database that ETM opens.
+DB = cast(Database, database)
+
+
+class QQClient(Protocol):
+    """What the mirror uses of the QQ plugin's client."""
+
+    loop: asyncio.AbstractEventLoop
+
+    def qq_face_map(self) -> dict[int, dict[str, str]]: ...
+
+    async def coolq_api_query(self, func_name: str, /, **params: str) -> Any: ...  # the action's JSON answer
+
+
+class QQChannel(Protocol):
+    QQClient: QQClient
 
 
 def open_link(url: str, timeout: int) -> HTTPResponse:
@@ -140,7 +164,7 @@ def document_type(file: bytes | BinaryIO) -> str | None:
     finally:
         data.seek(0)
     short, long = sorted(image.size)
-    return image.format.lower() if size > MAX_PHOTO or short + long > 10000 or long > 20 * short else None
+    return cast(str, image.format).lower() if size > MAX_PHOTO or short + long > 10000 or long > 20 * short else None
 
 
 def moves(file: bytes | BinaryIO) -> bool:
@@ -149,7 +173,7 @@ def moves(file: bytes | BinaryIO) -> bool:
     size = data.seek(0, os.SEEK_END)
     try:
         image = Image.open(data)
-        return size >= MIN_GIF and image.format == "GIF" and image.is_animated and not document_type(file)
+        return size >= MIN_GIF and isinstance(image, GifImageFile) and image.is_animated and not document_type(file)
     except Exception:  # noqa: BLE001 - not a picture: Telegram's answer to it decides
         return False
     finally:
@@ -275,17 +299,25 @@ def topic_name(nickname: str | None, uin: int) -> str:
 
 
 class Mirror:
-    def __init__(self, chat: int, poll_interval: int, bot_manager=None, qq=None, saved: Saved | None = None):
+    def __init__(
+        self,
+        chat: int,
+        poll_interval: int,
+        bot_manager: TelegramBotManager | None = None,
+        qq: QQClient | None = None,
+        saved: Saved | None = None,
+    ):
         self.chat, self.poll_interval = chat, poll_interval
         self.saved = saved
-        self.bot_manager, self._qq = bot_manager or coordinator.master.bot_manager, qq
+        self.bot_manager = bot_manager or cast("TelegramChannel", coordinator.master).bot_manager
+        self._qq = qq
         self.handing_over = threading.Lock()  # held from the choice of a post until it is marked
         self.stopped = threading.Event()
         self.refusals = 0
 
     @property
-    def qq(self):
-        return self._qq or coordinator.slaves[QQ_CHANNEL].QQClient
+    def qq(self) -> QQClient:
+        return self._qq or cast(QQChannel, coordinator.slaves[QQ_CHANNEL]).QQClient
 
     @property
     def max_upload(self) -> int:
@@ -296,7 +328,7 @@ class Mirror:
         if self.stopped.wait(START_DELAY):
             return
         try:
-            with connection_scope(database):
+            with connection_scope(DB):
                 create_tables()
         except Exception:
             log.exception("QQ Zone mirror could not prepare its tables; staying idle")
@@ -315,7 +347,7 @@ class Mirror:
         None if it is not stored or not whole, or if a file is not saved and its link does not give it any more. If the
         server of saved files does not answer, the error goes up."""
         key = f"{uin}_311_{post_id}_"
-        with connection_scope(database):
+        with connection_scope(DB):
             raw = QzonePost.select(QzonePost.raw).where(QzonePost.key == key).scalar()
         row = json.loads(raw or "{}")
         post = {name if name.startswith("cell_") else f"cell_{name}": part for name, part in row.items()}
@@ -341,7 +373,7 @@ class Mirror:
         """Store the post of a public page for ``shared_post``, unless it is stored already or the page has no key."""
         row = {name.removeprefix("cell_"): part for name, part in page.items()}
         if (row.get("comm") or {}).get("ugckey"):
-            with connection_scope(database):
+            with connection_scope(DB):
                 self.store([row], "share")
 
     def address(self, name: str, item: Media) -> str | None:
@@ -382,13 +414,13 @@ class Mirror:
         the page that reaches the newest post stored before it began. The cursor is saved with each page, so a
         restart goes on from the page it stopped at.
         """
-        with connection_scope(database):
+        with connection_scope(DB):
             state = QzoneFetch.get_by_id(1)
             if state.cursor is None:
                 state.cursor = ""
                 newest = QzonePost.select(fn.MAX(QzonePost.time)).where(QzonePost.source == "feed")
                 state.stop_at = newest.scalar() if state.backfilled else None
-        answer = self.feed(state.cursor)
+        answer = self.feed(state.cursor or "")  # set above if it was None
         data = answer.get("data") if answer.get("code") == 0 else None
         if not isinstance(data, dict):
             self.refused(state, answer)
@@ -404,7 +436,7 @@ class Mirror:
             ended = "no cursor"
         elif state.stop_at is not None and min(row["comm"]["time"] for row in rows) <= state.stop_at:
             ended = "reached stored posts"
-        with connection_scope(database), database.atomic():
+        with connection_scope(DB), database.atomic():
             self.store(rows)
             if ended and not state.backfilled:
                 self.log_backfill(ended)
@@ -424,7 +456,7 @@ class Mirror:
         if not state.cursor or self.refusals < MAX_REFUSALS:
             return
         self.refusals = 0
-        with connection_scope(database):
+        with connection_scope(DB):
             if state.backfilled:
                 log.info("A saved QQ Zone feed page keeps failing; reading again from the newest post")
                 state.cursor = ""
@@ -481,7 +513,7 @@ class Mirror:
         stores the newest page first, and the older posts of its later pages must go out before those of the first.
         """
         idle = QzoneFetch.select().where(QzoneFetch.id == 1, QzoneFetch.backfilled, QzoneFetch.cursor.is_null())
-        with connection_scope(database):
+        with connection_scope(DB):
             post = (
                 QzonePost.select()
                 .where(QzonePost.source == "feed", QzonePost.message_id.is_null(), QzonePost.error.is_null())
@@ -505,7 +537,7 @@ class Mirror:
             return self.leave_out(post, str(error))
         self.hand_over(author, build, post, message_thread_id=author.thread_id)
         post.message_id, post.dated = 0, late
-        with connection_scope(database):
+        with connection_scope(DB):
             post.save(only=[QzonePost.message_id, QzonePost.dated])
         return True
 
@@ -513,14 +545,14 @@ class Mirror:
     def leave_out(post: QzonePost, reason: str) -> bool:
         log.warning("QQ Zone post %s cannot be sent, going on without it: %s", post.id, reason)
         post.error = reason
-        with connection_scope(database):
+        with connection_scope(DB):
             post.save(only=[QzonePost.error])
         return True
 
     def topic(self, uin: int, name: str) -> QzoneAuthor:
         """The poster with their topic and its pinned first message, made now if they are missing. When they rename, the
         topic and that message take the new name. The main bot does all this, as it has the rights for it."""
-        with connection_scope(database):
+        with connection_scope(DB):
             author = QzoneAuthor.get_or_none(QzoneAuthor.uin == uin)
         if author is None:
             author = self.create_topic(uin, name)
@@ -533,7 +565,7 @@ class Mirror:
             except DeliveryUncertainError as error:  # it may be there: the posts go on, and it is not sent again
                 log.warning("QQ Zone first message of topic %s: %s", author.thread_id, error)
                 author.intro_id, author.pinned = 0, True
-            with connection_scope(database):
+            with connection_scope(DB):
                 author.save()
         if not author.pinned:  # a timeout or network error goes up: the post waits and the pin is tried again
             try:
@@ -544,7 +576,7 @@ class Mirror:
                 text = "QQ Zone topic %s: its first message %s could not be pinned: %s"
                 log.warning(text, author.thread_id, author.intro_id, error)
             author.pinned = True
-            with connection_scope(database):
+            with connection_scope(DB):
                 author.save()
         return author
 
@@ -559,7 +591,7 @@ class Mirror:
                 raise
             log.warning("QQ Zone topic for %s could not have their nickname as its name: %s", uin, error)
             return self.create_topic(uin, str(uin), refused=name)
-        with connection_scope(database):
+        with connection_scope(DB):
             author = QzoneAuthor.create(uin=uin, name=name, refused=refused, thread_id=topic.message_thread_id)
         time.sleep(TOPIC_GAP)
         return author
@@ -577,24 +609,30 @@ class Mirror:
         if author.intro_id:
             self.hand_over_intro(author, name, message_id=author.intro_id)
         author.name, author.refused = name, refused
-        with connection_scope(database):
+        with connection_scope(DB):
             author.save()
 
     def hand_over_intro(self, author: QzoneAuthor, name: str, **place: int) -> Future:
         build = partial(render_intro, author.uin, name, self.chat_link(author.uin))
-        return self.hand_over(author, build, _required_sender_bot_id="__main__", **place)
+        return self.hand_over(author, build, None, _required_sender_bot_id="__main__", **place)
 
     @staticmethod
     def chat_link(uin: int) -> tuple[str, str] | None:
         """A link to the bridged chat with this QQ friend and its name, the way ETM routes the chat."""
         slave = f"{QQ_CHANNEL} private_{uin}"
-        with connection_scope(database):
+        with connection_scope(DB):
             info = SlaveChatInfo.get_or_none(
                 SlaveChatInfo.slave_channel_id == QQ_CHANNEL,
                 SlaveChatInfo.slave_chat_uid == f"private_{uin}",
                 SlaveChatInfo.slave_chat_group_id.is_null(),
             )
-            linked = ChatAssoc.select().where(ChatAssoc.slave_uid == slave).order_by(ChatAssoc.id).first()
+            # peewee gives a model without a primary key of its own the field id
+            linked = (
+                ChatAssoc.select()
+                .where(ChatAssoc.slave_uid == slave)
+                .order_by(ChatAssoc.id)  # pyrefly: ignore[missing-attribute]
+                .first()
+            )
             chat = linked.master_uid.split(" ")[1] if linked else None
             topics = TopicAssoc.select().where(TopicAssoc.slave_uid == slave)
             topic = topics.where(TopicAssoc.topic_chat_id == chat) if chat else topics
@@ -610,7 +648,7 @@ class Mirror:
         name = (info.slave_chat_alias or info.slave_chat_name) if info else "聊天"
         if topic and topic.topic_chat_id.startswith("-100"):
             return f"https://t.me/c/{topic.topic_chat_id[4:]}/{topic.message_thread_id}", name
-        if message:  # their newest message there
+        if message and chat:  # their newest message there
             return f"https://t.me/c/{chat[4:]}/{message.master_msg_id.split('.', 1)[1]}", name
         return None
 
@@ -639,7 +677,9 @@ class Mirror:
         """What ``copy`` returns. With ``helpers``, the file is fetched in parts, here and by them, if the server gives
         parts. If one fails, the others end and the error goes up. So it does if the file changes meanwhile: it may still
         be being written, and must not be read again at once. NotThePart is only for a part that is not as asked."""
-        if (first := self.saved.open(name, 0 if helpers else None)) is None:
+        saved = self.saved
+        assert saved  # saved_files asks for a copy only if there is a folder
+        if (first := saved.open(name, 0 if helpers else None)) is None:
             return None
         ended, writing = threading.Event(), threading.Lock()
 
@@ -656,7 +696,7 @@ class Mirror:
             for start in starts:  # each part goes to one of the threads
                 if ended.is_set():
                     return
-                if (part := self.saved.open(name, start)) is None:
+                if (part := saved.open(name, start)) is None:
                     raise ValueError("the file is gone")
                 with part:
                     if file_of(part) != whole:
@@ -673,7 +713,7 @@ class Mirror:
             file = copies.enter_context(TemporaryFile())  # noqa: SIM115 - closed with the others
             rest = range(PART, whole[0], PART) if first.status == 206 else ()
             starts = iter(rest)
-            helping = [helpers.submit(write_parts) for _ in rest[: CONNECTIONS - 1]]
+            helping = [helpers.submit(write_parts) for _ in rest[: CONNECTIONS - 1]] if helpers else []
             for helper in helping:
                 helper.add_done_callback(lambda helper: helper.cancelled() or helper.exception() and ended.set())
             try:
@@ -716,7 +756,8 @@ class Mirror:
                 files[item.id] = upload(item, file, moving=gifs < MAX_GIFS) if file else None
         if dropped:
             log.warning("QQ Zone %s is sent without %d of its %d media files", name, len(dropped), len(files))
-        return html, [files[item.id] for item in media]
+        # build leaves out the dropped ones, which are those without a file
+        return html, [cast(InputMedia, files[item.id]) for item in media]
 
     def hand_over(self, author: QzoneAuthor, build: partial, post: QzonePost | None = None, **place) -> Future:
         """Put a post or the first message of a topic into ETM's queue, or an edit if ``place`` is a message. ETM sends
@@ -725,9 +766,9 @@ class Mirror:
         name = f"post {post.id}" if post else f"first message of topic {author.thread_id}"
         context = None
         if post:  # so that ETM records it in its message log
-            chat, to = GroupChat(module_id=SOURCE, uid=str(author.uin), with_self=False), self.bot_manager.channel
+            chat, to = GroupChat(module_id=SOURCE, uid=ChatID(str(author.uin)), with_self=False), self.bot_manager.channel
             poster = chat.add_member(name="", uid=chat.uid)  # ETM can read back only a message whose author is a member
-            message = ETMMsg(uid=post.key, text="", chat=chat, author=poster, type=MsgType.Text, deliver_to=to)
+            message = ETMMsg(uid=MessageID(post.key), text="", chat=chat, author=poster, type=MsgType.Text, deliver_to=to)
             context = QueuedDbLogContext(message)
         with ExitStack() as copies:  # ETM makes its own copies of the files
             html, files = self.collect(name, build, copies, post)

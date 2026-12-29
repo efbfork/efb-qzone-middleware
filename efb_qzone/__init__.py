@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from typing import TYPE_CHECKING, cast
 
 from ehforwarderbot import Message, coordinator, utils
 from ehforwarderbot.middleware import Middleware
@@ -15,6 +16,9 @@ from ehforwarderbot.types import InstanceID, ModuleID
 from ruamel.yaml import YAML
 
 from .mirror import Mirror, Saved
+
+if TYPE_CHECKING:
+    from efb_telegram_master import TelegramChannel
 
 __version__ = "0.1.0"
 
@@ -38,26 +42,27 @@ class QzoneMirrorMiddleware(Middleware):
             return
         saved = None
         if config.get("saved_url"):
-            saved = Saved(config["saved_url"], config.get("saved_user"), config.get("saved_password_file"))
-        self.mirror = Mirror(int(config["chat"]), int(config.get("poll_interval", 600)), saved=saved)
+            saved = Saved(config["saved_url"], config.get("saved_user") or "", config.get("saved_password_file") or "")
+        mirror = self.mirror = Mirror(int(config["chat"]), int(config.get("poll_interval", 600)), saved=saved)
         # EFB does not tell middlewares that it stops, only channels, the master first. A post that ETM has but that is
         # not marked yet would be sent again after the restart.
-        stop_master = coordinator.master.stop_polling
+        master = cast("TelegramChannel", coordinator.master)
+        stop_master = master.stop_polling
 
         def stop_polling() -> None:
             try:
-                self.mirror.stop()
+                mirror.stop()
             finally:
                 stop_master()
 
-        coordinator.master.stop_polling = stop_polling
-        threading.Thread(target=self.mirror.run, name="qzone mirror", daemon=True).start()
+        master.stop_polling = stop_polling
+        threading.Thread(target=mirror.run, name="qzone mirror", daemon=True).start()
 
     def shared_post(self, uin: int, post_id: str) -> dict | None:
         """The stored post ``post_id`` of the QQ number ``uin`` in the shape in which QQ Zone's public page has it
         (``cell_comm``, ``cell_summary``, ...), or None if it is not stored or something of it is missing. Its saved
         pictures and videos have the address of the saved file, to be read with ``saved_headers``."""
-        return self.mirror and self.mirror.shared_post(uin, post_id)
+        return self.mirror.shared_post(uin, post_id) if self.mirror else None
 
     def keep_shared_post(self, page: dict) -> None:
         """Store a post that was read from QQ Zone's public page, given as the page has it (``cell_comm``, ...), for

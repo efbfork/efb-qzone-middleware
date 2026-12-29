@@ -176,15 +176,15 @@ With EFB stopped you can:
 
 A post whose `message_id` is emptied is sent again, also if its message is there or it still waits in ETM's queue.
 
-## Tests
-
-The tests run ETM's real queue and tables on SQLite and fake only the QQ client and Telegram.
+## Development
 
 ```bash
-uv venv -p 3.10 && uv pip install ehforwarderbot \
-    git+https://github.com/Ovler-Young/efb-telegram-master@dev -e '.[tests]'
-.venv/bin/python -m pytest
+uv sync
+uv run pytest
+uv run pyrefly check
 ```
+
+The tests run ETM's real queue and tables on SQLite and fake only the QQ client and Telegram.
 
 ## Credits
 

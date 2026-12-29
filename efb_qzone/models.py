@@ -8,6 +8,7 @@ from peewee import SQL, AutoField, BigIntegerField, BooleanField, IntegerField, 
 from playhouse.migrate import SchemaMigrator, migrate
 
 
+# peewee reads each model's Meta and takes it off the class, so it overrides nothing and cannot inherit BaseModel.Meta.
 class QzonePost(BaseModel):
     """One row of the friend feed, as the feed returned it, or a shared post in the same shape."""
 
@@ -15,13 +16,14 @@ class QzonePost(BaseModel):
     key = TextField(unique=True)  # comm.ugckey
     uin = BigIntegerField()  # the poster
     time = BigIntegerField()  # comm.time, Unix seconds
-    raw = TextField()  # the row's JSON
+    # the row's JSON; the column's name hides peewee's Model.raw(), which nothing calls on this table
+    raw = TextField()  # pyrefly: ignore[bad-override]
     message_id = BigIntegerField(null=True)  # 0 once ETM has the post; ETM's message log has the message's ID
     error = TextField(null=True)  # why it was left out
     dated = BooleanField(null=True)  # the message starts with the post's time; None: not sent
     source = TextField(constraints=[SQL("DEFAULT 'feed'")])  # "share": from a share, not sent until the feed has it
 
-    class Meta:
+    class Meta:  # pyrefly: ignore[bad-override]
         table_name = "qzone_post"
 
 
@@ -35,7 +37,7 @@ class QzoneAuthor(BaseModel):
     intro_id = BigIntegerField(null=True)  # the pinned first message; 0 if it is not known whether it arrived
     pinned = BooleanField(default=False)  # Telegram answered the pin of the first message (pinned, or refused)
 
-    class Meta:
+    class Meta:  # pyrefly: ignore[bad-override]
         table_name = "qzone_author"
 
 
@@ -47,7 +49,7 @@ class QzoneFetch(BaseModel):
     stop_at = BigIntegerField(null=True)  # a pass ends at a page reaching this post time; None: at the end
     backfilled = BooleanField(default=False)  # the first pass reached the end of the feed
 
-    class Meta:
+    class Meta:  # pyrefly: ignore[bad-override]
         table_name = "qzone_fetch"
 
 
