@@ -33,7 +33,7 @@ class QzoneMirrorMiddleware(Middleware):
     __version__ = __version__
     mirror: Mirror | None = None  # None: turned off
 
-    def __init__(self, instance_id: InstanceID | None = None):
+    def __init__(self, instance_id: InstanceID | None = None) -> None:
         super().__init__(instance_id)
         path = utils.get_config_path(self.middleware_id)
         config = (YAML(typ="safe").load(path) if path.exists() else None) or {}

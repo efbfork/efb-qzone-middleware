@@ -306,7 +306,7 @@ class Mirror:
         bot_manager: TelegramBotManager | None = None,
         qq: QQClient | None = None,
         saved: Saved | None = None,
-    ):
+    ) -> None:
         self.chat, self.poll_interval = chat, poll_interval
         self.saved = saved
         self.bot_manager = bot_manager or cast("TelegramChannel", coordinator.master).bot_manager

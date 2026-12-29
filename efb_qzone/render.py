@@ -125,7 +125,7 @@ def render(
     dropped: frozenset[str] = frozenset(),
     stills: frozenset[str] = frozenset(),
     documents: frozenset[str] = frozenset(),
-):
+) -> tuple[str, list[Media]]:
     """The HTML and its media, in the order of their places in it, for one feed row; ``dated`` starts it with the post's
     time, ``dropped`` media show as a note, videos in ``stills`` show as their still picture, pictures in ``documents``
     as files."""
@@ -188,7 +188,7 @@ def render_intro(
     dropped: frozenset[str] = frozenset(),
     documents: frozenset[str] = frozenset(),
     **_,  # what else render() takes changes nothing here
-):
+) -> tuple[str, list[Media]]:
     """The first, pinned message of a poster's topic: avatar, nickname, QQ number and where the chat with them is."""
     avatar = Media("a0", "photo", f"https://q1.qlogo.cn/g?b=qq&nk={uin}&s=640")
     if link:
