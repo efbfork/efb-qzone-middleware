@@ -29,6 +29,7 @@ import pytest
 from efb_telegram_master.auxiliary_bot import AuxiliaryBot
 from efb_telegram_master.bot_manager import TelegramBotManager
 from efb_telegram_master.bot_pool import BotPool
+from efb_telegram_master.chat_object_cache import ChatObjectCacheManager
 from efb_telegram_master.custom_emoji import CustomEmojiConfig, CustomEmojiStore
 from efb_telegram_master.db import ChatAssoc, DatabaseManager, MsgLog, SlaveChatInfo, TopicAssoc, database
 from efb_telegram_master.delivery_states import HELD_STATES, classify
@@ -118,9 +119,10 @@ class FakeQQ:
             return self.refusals.pop(0)
         if attach_info not in self.pages:  # QQ Zone refuses a page it no longer knows
             return {"ret": 0, "code": -10001, "message": "refused", "data": {}}
-        if isinstance(self.pages[attach_info], Exception):
-            raise self.pages[attach_info]
-        rows, cursor = self.pages[attach_info]
+        page = self.pages[attach_info]
+        if isinstance(page, Exception):
+            raise page
+        rows, cursor = page
         return {
             "ret": 0,
             "code": 0,
@@ -1222,6 +1224,10 @@ def test_etm_has_a_post_under_its_key_in_its_queue_and_after_a_restart_in_its_me
     (log,) = MsgLog.select().where(MsgLog.slave_origin_uid == "qzone.mirror 11")
     assert (log.slave_message_id, log.master_msg_id) == (post.key, f"{CHAT}.{bot.sends[0][2]}")
     assert len(bot.sends) == 1 and bot.sends[0][3].keys() == {"html"}  # a rich message without files
+    # /rm and /react read the message back from the log
+    chats = ChatObjectCacheManager(SimpleNamespace(db=etm.db, channel_id="blueset.telegram", flag=lambda _: None))
+    restored = log.build_etm_msg(chats, recur=False)
+    assert (restored.chat.uid, restored.author.uid) == ("11", "11")
 
 
 def test_a_topic_that_takes_longer_than_etm_waits_for_it_is_made_once(etm, monkeypatch):
