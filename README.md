@@ -94,7 +94,7 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
 
 ## Requirements
 
-- Python 3.10 or newer, ehforwarderbot 2.1.1 or newer.
+- Python 3.12 or newer, ehforwarderbot 2.1.1 or newer.
 - ETM from the [Ovler-Young fork](https://github.com/Ovler-Young/efb-telegram-master), branch `dev`, in a version whose
   queue sends a text with one file as a rich message (end of December 2026 or newer). The plugin uses ETM's database
   models, connection handling and queue, so the ETM release on PyPI does not work.
