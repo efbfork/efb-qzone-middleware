@@ -494,7 +494,7 @@ class Mirror:
             "QQ Zone backfill finished (%s): %d posts stored, the oldest from %s",
             reason,
             QzonePost.select().count(),
-            datetime.datetime.fromtimestamp(oldest, datetime.timezone.utc).isoformat() if oldest else "none",
+            datetime.datetime.fromtimestamp(oldest, datetime.UTC).isoformat() if oldest else "none",
         )
 
     # Posting
