@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, override
 
 from ehforwarderbot import Message, coordinator, utils
 from ehforwarderbot.middleware import Middleware
@@ -78,5 +78,6 @@ class QzoneMirrorMiddleware(Middleware):
         saved = self.mirror and self.mirror.saved
         return saved.login() if saved and address.startswith(saved.folder) else None
 
+    @override
     def process_message(self, message: Message) -> Message | None:
         return message
