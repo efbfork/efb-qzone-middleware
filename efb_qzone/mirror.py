@@ -50,6 +50,7 @@ log = logging.getLogger(__name__)
 
 QQ_CHANNEL = ModuleID("milkice.qq")
 SOURCE = ModuleID("qzone.mirror")  # with a QQ number, the chat that ETM records a poster's posts under
+EDIT = -1  # as qzone_post.message_id: the post is out, and its message is to be written anew
 START_DELAY = 60  # let ETM and the QQ client finish starting
 PAGE_DELAY = 10  # seconds between the pages of one pass; the feed is read with the user's own QQ login
 FETCHES = 4  # saved files of one post fetched at the same time
@@ -510,11 +511,13 @@ class Mirror:
                     delay = ERROR_DELAY
 
     def send_next(self) -> bool:
-        """Hand the oldest post over to ETM, which does all the rest; False if there is none.
+        """Hand the oldest edit, else the oldest post, over to ETM, which does all the rest; False if there is none.
 
-        Nothing is sent before the first full read of the feed ends, nor while a later read is under way: a read
+        No post is sent before the first full read of the feed ends, nor while a later read is under way: a read
         stores the newest page first, and the older posts of its later pages must go out before those of the first.
         """
+        if self.edit_next():
+            return True
         idle = QzoneFetch.select().where(QzoneFetch.id == 1, QzoneFetch.backfilled, QzoneFetch.cursor.is_null())
         with connection_scope(DB):
             post = (
@@ -542,6 +545,35 @@ class Mirror:
         post.message_id, post.dated = 0, late
         with connection_scope(DB):
             post.save(only=[QzonePost.message_id, QzonePost.dated])
+        return True
+
+    def edit_next(self) -> bool:
+        """Hand ETM an edit of the oldest post marked with EDIT, which writes its message as the post would be sent now,
+        with the files that there are now; False if no post is marked. The mark goes once ETM has the edit: after a
+        restart in between, the same edit is made again, and Telegram answers that it changes nothing."""
+        with connection_scope(DB):
+            marked = QzonePost.select().where(QzonePost.source == "feed", QzonePost.message_id == EDIT)
+            post = marked.order_by(QzonePost.time, QzonePost.id.desc()).first()
+            if post is None:
+                return False
+            sent = (  # the newest one: ETM's log can still have a message of an earlier time the post was sent
+                MsgLog.select()
+                .where(MsgLog.slave_origin_uid == f"{SOURCE} {post.uin}", MsgLog.slave_message_id == post.key)
+                .where(MsgLog.master_msg_id.startswith(f"{self.chat}."))
+                .order_by(MsgLog.time.desc(nulls="LAST"))
+                .first()
+            )
+        if sent is None:  # it still waits in ETM's queue, or ETM has lost track of it
+            log.warning("QQ Zone post %s cannot be edited: ETM's log has no message of it", post.id)
+        else:
+            message = int(sent.master_msg_id.split(".", 1)[1])
+            build = partial(render, json.loads(post.raw), self.qq.qq_face_map(), post.dated)
+            bot = sent.sender_bot_id or "__main__"  # only the bot that sent a message can edit it
+            self.hand_over(QzoneAuthor(uin=post.uin), build, post, message_id=message, _required_sender_bot_id=bot)
+            log.info("QQ Zone post %s: ETM has the edit of message %s", post.id, message)
+        post.message_id = 0
+        with connection_scope(DB):
+            post.save(only=[QzonePost.message_id])
         return True
 
     @staticmethod

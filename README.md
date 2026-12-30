@@ -21,7 +21,7 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   another order.
 - ETM chooses the bot for each post: the auxiliary bot that sent the poster's last one, else the main bot, else another
   auxiliary bot. It passes over a bot that is disabled, not in the group, or told by Telegram to wait. Topics, their
-  first messages, pins and edits are left to the main bot.
+  first messages, pins and the edits of these are left to the main bot. A post is edited by the bot that sent it.
 - ETM records each post in its message log, under the chat `qzone.mirror <QQ number>` and the post's key. The ID of the
   Telegram message is only there.
 - A post handed over more than an hour after it was posted starts with its time in Beijing time (`YYYY-MM-DD HH:MM:SS`,
@@ -157,13 +157,25 @@ database.
 
 | Table | Holds |
 |---|---|
-| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id`: 0 once ETM has it (older versions put the ID of the message here), `error`: why it was left out (a post with any text here is not handed over), `dated`: whether its message starts with its time, `source`: `feed`, or `share` for a post from `keep_shared_post` that the feed has not given yet |
+| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id`: 0 once ETM has it (older versions put the ID of the message here), -1 while its message waits to be edited, `error`: why it was left out (a post with any text here is not handed over), `dated`: whether its message starts with its time, `source`: `feed`, or `share` for a post from `keep_shared_post` that the feed has not given yet |
 | `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `refused`: the nickname Telegram refused as the name, `intro_id`, the pinned first message (0 if it is not known whether it arrived), and `pinned` once Telegram has answered the pin |
 | `qzone_fetch` | One row: the saved `cursor` and `stop_at` of the read under way, and `backfilled` once the first full read is done |
 
 The plugin creates the tables on start if they are missing (and adds the columns `dated` and `refused` to older ones).
 It does not add `source`, and neither reads nor sends without it. If your table is older, add it before you update:
 `ALTER TABLE qzone_post ADD COLUMN source TEXT NOT NULL DEFAULT 'feed';`
+
+To have the messages of posts that are out written anew, as the posts would be sent now, for example when a missing
+file has been saved since:
+
+```sql
+UPDATE qzone_post SET message_id = -1 WHERE message_id IS NOT NULL AND id IN (...);
+```
+
+The plugin puts an edit of each into ETM's queue, ahead of the posts it has not handed over yet, and sets
+`message_id` back to 0. No new message is sent. If a file that the message shows cannot be had any more, the edit puts
+the note in its place. A post that has no message in ETM's log is not edited: the plugin logs a warning and sets its
+`message_id` back to 0 too.
 
 With EFB stopped you can:
 

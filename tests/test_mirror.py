@@ -1408,6 +1408,56 @@ def test_a_marked_post_is_kept_back_until_the_mark_is_gone(etm, monkeypatch):
     assert sent_by(bot) == [("p2", 1), ("p1", 1), ("p3", 1)]
 
 
+def test_a_post_marked_for_an_edit_has_its_message_written_anew_by_the_bot_that_sent_it(
+    etm, monkeypatch, server, caplog
+):
+    main, other, record = FakeBot(), FakeBot(), AuxiliaryBot("2:token")
+    other.me, other.ids, other.log, other.senders = SimpleNamespace(id=2), main.ids, main.log, main.senders
+    record.bot_id, record.bot, record._rate_limiter = 2, other, NoLimits()
+    record.update_membership(CHAT, True)
+    main.records = [record]
+    send, floods = main.do_api_request, [RetryAfter(300)]  # so that the other bot sends the first post
+
+    def flooded(endpoint, api_kwargs, **timeouts):
+        if floods:
+            raise floods.pop()
+        return send(endpoint, api_kwargs, **timeouts)
+
+    main.do_api_request = flooded
+    person(11)
+    rows = [row("p1", 11, "昵称", 1, "图", 2), *posts(11, 2)]
+    mirror = start(etm, main, qq := FakeQQ({"": (rows[::-1], "")}), saved=server.saved)
+    answer_downloads(monkeypatch, {})  # no link gives a picture any more
+    drain(mirror)
+    message = main.sends[0][2]
+    assert "2 个图片或视频无法加载" in main.sends[0][3]["html"] and main.senders[message] == 2
+
+    for number in range(2):
+        saved(server.folder, rows[0], f"p{number}.jpg").write_bytes(png(10, 10))
+    logged = MsgLog.get(MsgLog.slave_message_id == rows[0]["comm"]["ugckey"])
+    earlier = logged.__data__ | {"master_msg_id": f"{CHAT}.5", "time": datetime.datetime(2020, 1, 1)}
+    MsgLog.create(**earlier)  # from a first sending of the post, whose message is gone
+    QzonePost.update(message_id=mirror_module.EDIT).execute()
+    MsgLog.delete().where(MsgLog.slave_message_id == rows[1]["comm"]["ugckey"]).execute()  # ETM does not know this one
+    mirror = start(etm, main, qq, saved=server.saved)
+    with monkeypatch.context() as patch:
+        patch.setattr(etm.manager, "_enqueue_requests", Mock(side_effect=QueueEnqueueError("no room")))
+        with pytest.raises(QueueEnqueueError):
+            mirror.send_next()
+    assert QzonePost.get(QzonePost.time == 1).message_id == mirror_module.EDIT  # ETM has not taken it
+    drain(mirror)
+
+    (edit,) = [entry for entry in main.log if entry[0] == "edit"]
+    assert edit[1] == message and main.senders[message] == 2 and len(main.sends) == 2
+    assert edit[2]["html"].startswith("<p><code>") and "无法加载" not in edit[2]["html"]  # dated as when it was sent
+    assert edit[3].keys() == {"p0", "p1"}
+    assert [(post.message_id, post.dated) for post in QzonePost.select().order_by(QzonePost.time)] == [(0, True)] * 2
+    logs = MsgLog.select().where(MsgLog.slave_origin_uid == "qzone.mirror 11").order_by(MsgLog.time)
+    assert [(log.master_msg_id, log.sender_bot_id) for log in logs] == [(f"{CHAT}.5", "2"), (f"{CHAT}.{message}", "2")]
+    lost = QzonePost.get(QzonePost.time == 2)
+    assert f"QQ Zone post {lost.id} cannot be edited: ETM's log has no message of it" in caplog.text
+
+
 def page(post: dict) -> dict:
     """The post as its public page has it."""
     return {f"cell_{name}": part for name, part in post.items()}

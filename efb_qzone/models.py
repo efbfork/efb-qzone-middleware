@@ -18,7 +18,8 @@ class QzonePost(BaseModel):
     time = BigIntegerField()  # comm.time, Unix seconds
     # the row's JSON; the column's name hides peewee's Model.raw(), which nothing calls on this table
     raw = TextField()  # pyrefly: ignore[bad-override]
-    message_id = BigIntegerField(null=True)  # 0 once ETM has the post; ETM's message log has the message's ID
+    # 0 once ETM has the post, -1 to have its message edited; ETM's message log has the message's ID
+    message_id = BigIntegerField(null=True)
     error = TextField(null=True)  # why it was left out
     dated = BooleanField(null=True)  # the message starts with the post's time; None: not sent
     source = TextField(constraints=[SQL("DEFAULT 'feed'")])  # "share": from a share, not sent until the feed has it
