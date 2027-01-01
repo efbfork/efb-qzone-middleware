@@ -21,6 +21,7 @@ class QzonePost(BaseModel):
     error = TextField(null=True)  # why it was left out
     dated = BooleanField(null=True)  # the message starts with the post's time; None: not sent
     source = TextField(constraints=[SQL("DEFAULT 'feed'")])  # "share": from a share, not sent until the feed has it
+    to_save = BooleanField(null=True)  # its files are to be saved; False: done; None: the mirror does not save them
 
     class Meta:  # pyrefly: ignore[bad-override]
         table_name = "qzone_post"

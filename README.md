@@ -39,12 +39,19 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   server (`saved_url`, see [Configure](#configure)). A saved file is used instead of the one from its link. If the
   server has the folder but not the file (404), the link is used. If the folder is missing too, for example because the
   server's disk is not mounted, the post waits and is tried again a minute later, for as long as that lasts. The same
-  goes for a server that does not answer, or answers with another error.
+  goes for a server that does not answer, or answers with another error. It does not go for a post of the last hour whose
+  files the mirror saves itself: that post is sent from its links, without asking the server.
 - A saved file is `<first two characters of the name>/<name>` in that folder. Its name is
   `<SHA-256 of the post's key, in hexadecimal>-<place>`, with the ending `.jpg` for a picture of any type and `.mp4` for
   a video. The place is `v0` for the post's own video, `p0`, `p1` and so on for its pictures in the feed's order, `c0`
-  for the picture of a shared link, and `ov0`, `o0`, `o1` and so on for the same in the original it reposts. The plugin
-  does not save files there itself.
+  for the picture of a shared link, and `ov0`, `o0`, `o1` and so on for the same in the original it reposts.
+- With `upload_url` (see [Configure](#configure)) the plugin saves the files of the posts it reads from the feed from
+  then on, under these names, whether it can send them or not. It does so beside the sending, every `poll_interval`
+  seconds: it reads each file from its link into a temporary file, whatever its size, uploads it and checks its size on
+  the server. A post keeps its mark in the database until all its files are there, so a server that is down or a restart
+  only puts the saving off. A video link expires after 6 hours, though: a server that is away for longer costs those
+  videos. A file for which QQ answers with an error or with its placeholder for a withdrawn one is not saved, with a
+  warning in the log. Posts stored before `upload_url` was set are not saved.
 - One message can upload 2000 MB if ETM sends through a local Bot API server (its flag `local_tdlib_api`), else 50 MB.
 - Telegram takes an uploaded picture only up to 10 MB, up to 10000 pixels in width and height together, and up to 20
   times as long as wide. A picture or GIF over one of these limits is uploaded as a document, which the message shows
@@ -136,6 +143,18 @@ The file holds the password, or a line `QQIMG_WEBDAV_PASSWORD=<password>` as for
 [efb_qq_image_fallback](https://github.com/efbfork/efb_qq_image_fallback). It is read again for every file, so a new
 password needs no restart.
 
+To have the files of new posts saved there, add the address at which that folder is written with WebDAV (it may be
+`saved_url` itself, or another one of the same folder), and its login:
+
+```yaml
+upload_url: http://files.internal:5244/dav/qzone
+upload_user: someone
+upload_password_file: ~/.config/qzone-upload   # as saved_password_file
+```
+
+A `qzone_post` table made by an earlier version of the plugin needs a column before you update, with or without
+`upload_url`: `ALTER TABLE qzone_post ADD COLUMN to_save BOOLEAN;`
+
 ## Enable
 
 Add `qzone.mirror` to `middlewares` in the profile's `config.yaml` and restart EFB:
@@ -156,7 +175,7 @@ database.
 
 | Table | Holds |
 |---|---|
-| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id`: 0 once ETM has it (older versions put the ID of the message here), -1 while its message waits to be edited, `error`: why it was left out (a post with any text here is not handed over), `dated`: whether its message starts with its time, `source`: `feed`, or `share` for a post from `keep_shared_post` that the feed has not given yet |
+| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id`: 0 once ETM has it (older versions put the ID of the message here), -1 while its message waits to be edited, `error`: why it was left out (a post with any text here is not handed over), `dated`: whether its message starts with its time, `source`: `feed`, or `share` for a post from `keep_shared_post` that the feed has not given yet, `to_save`: true while its files are to be saved, false once they are, empty if the plugin does not save them |
 | `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `intro_id`, the pinned first message (0 if it is not known whether it arrived), and `pinned` once Telegram has answered the pin |
 | `qzone_fetch` | One row: the saved `cursor` and `stop_at` of the read under way, and `backfilled` once the first full read is done |
 

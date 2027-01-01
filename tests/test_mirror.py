@@ -278,12 +278,14 @@ class Manager(TelegramBotManager):
                 waiter.set_exception(Crash())
 
 
-def start(etm: SimpleNamespace, bot: FakeBot, qq: FakeQQ, saved: Saved | None = None) -> Mirror:
+def start(
+    etm: SimpleNamespace, bot: FakeBot, qq: FakeQQ, saved: Saved | None = None, upload: Saved | None = None
+) -> Mirror:
     """A new process of EFB."""
     if etm.manager:
         etm.manager.kill()
     etm.manager = bot.manager = Manager(bot, etm.db, etm.path)
-    return Mirror(CHAT, 600, etm.manager, qq, saved=saved)
+    return Mirror(CHAT, 600, etm.manager, qq, saved=saved, upload=upload)
 
 
 @pytest.fixture
@@ -329,7 +331,7 @@ def server(tmp_path, monkeypatch):
             if server.trouble == "silent":
                 return
             file = server.folder / self.path.removeprefix("/dav/saved/")
-            found = file.is_dir() if self.command == "HEAD" else file.is_file()
+            found = file.exists() if self.command == "HEAD" else file.is_file()
             status = server.trouble if isinstance(server.trouble, int) else 200 if found else 404
             if self.headers["Authorization"] != f"Basic {b64encode(b'someone:secret').decode()}":
                 status = 401
@@ -345,11 +347,12 @@ def server(tmp_path, monkeypatch):
                 status = trouble if isinstance(trouble, int) else 206
                 if trouble == "emptied":  # it is about to be written anew
                     data, status = b"", 200
+            length = file.stat().st_size if self.command == "HEAD" and status == 200 and file.is_file() else len(data)
             server.running.append(self.path)
             server.most = max(server.most, len(server.running))
             sleep(0.02 * (status == 206))  # so that those of the same time meet
             self.send_response(status)
-            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Length", str(length))
             self.send_header("ETag", tag)
             if status == 206:
                 self.send_header("Content-Range", f"bytes {start}-{start + len(data) - 1}/{whole}")
@@ -359,6 +362,26 @@ def server(tmp_path, monkeypatch):
             self.wfile.write(data[:-1] if trouble == "cut" else data)
 
         do_HEAD = do_GET
+
+        def do_MKCOL(self):
+            folder = server.folder / self.path.removeprefix("/dav/saved/")
+            status = server.trouble if isinstance(server.trouble, int) else 405 if folder.is_dir() else 201
+            if status == 201:
+                folder.mkdir()
+            self.answer(status)
+
+        def do_PUT(self):
+            data = self.rfile.read(int(self.headers["Content-Length"]))
+            file = server.folder / self.path.removeprefix("/dav/saved/")
+            status = server.trouble if isinstance(server.trouble, int) else 201 if file.parent.is_dir() else 409
+            if status == 201:
+                file.write_bytes(data)
+            self.answer(status)
+
+        def answer(self, status):
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def log_message(self, *args):
             pass
@@ -383,9 +406,10 @@ def server(tmp_path, monkeypatch):
 urlopen = urllib.request.urlopen
 
 
-def answer_downloads(monkeypatch, answers: dict[str, tuple[str, bytes, int]] | None = None) -> None:
+def answer_downloads(monkeypatch, answers: dict[str, tuple[str, bytes, int] | int] | None = None) -> None:
     """Answer the plugin's downloads by URL with a type, a body and the length announced for it; refuse all others but
-    those from the server of saved files. Without ``answers``, every link works and gives its own URL as the body."""
+    those from the server of saved files. An answer that is a number is that error status. Without ``answers``, every
+    link works and gives its own URL as the body."""
 
     def answer(request, timeout):
         if request.host.startswith("127.0.0.1"):
@@ -394,7 +418,10 @@ def answer_downloads(monkeypatch, answers: dict[str, tuple[str, bytes, int]] | N
         if answers is not None and url not in answers:
             raise HTTPError(url, 403, "Forbidden", None, None)
         works = ("video/mp4" if ".mp4" in url else "image/jpeg", url.encode(), len(url))
-        mime, body, length = (answers or {}).get(url, works)
+        given = (answers or {}).get(url, works)
+        if isinstance(given, int):
+            raise HTTPError(url, given, "Error", None, None)
+        mime, body, length = given
         head = f"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {length}\r\n\r\n".encode()
         response = HTTPResponse(SimpleNamespace(makefile=lambda mode: io.BytesIO(head + body)))
         response.begin()
@@ -1612,3 +1639,49 @@ def test_only_the_address_of_a_saved_file_gets_the_login(middleware, server):
     assert urllib.request.urlopen(request, timeout=5).read() == b"video"
     for other in (picture(0)["photourl"]["1"]["url"], f"{server.saved.url}-other/aa/aa-v0.mp4"):
         assert middleware.saved_headers(other) is None
+
+
+def links(post: dict) -> list[str]:
+    return [picture["photourl"]["1"]["url"] for picture in post["pic"]["picdata"]]
+
+
+def to_save() -> list[bool | None]:
+    return [post.to_save for post in QzonePost.select().order_by(QzonePost.time)]
+
+
+def test_new_posts_are_sent_without_the_server_and_their_files_saved_when_it_answers(etm, monkeypatch, server):
+    post = row("d1", 10001, "昵称A", int(datetime.datetime.now().timestamp()), "图", 2)
+    files = {url: png(width, 100) for width, url in enumerate(links(post), 100)}
+    answer_downloads(monkeypatch, {url: ("image/png", data, len(data)) for url, data in files.items()})
+    bot, qq = FakeBot(), FakeQQ({"": ([post], "")})
+    server.trouble = 503
+    mirror = start(etm, bot, qq, saved=server.saved, upload=server.saved)
+    drain(mirror)
+    assert len(bot.sends) == 2 and server.asked == 0  # the topic's first message and the post, the server not asked
+    mirror.save_new()
+    assert to_save() == [True]
+    server.trouble = None
+    start(etm, bot, qq, saved=server.saved, upload=server.saved).save_new()  # after a restart
+    assert [saved(server.folder, post, f"p{n}.jpg").read_bytes() for n in range(2)] == list(files.values())
+    assert to_save() == [False]
+
+
+def test_a_file_is_saved_whole_or_tried_again_until_qq_says_there_is_none(etm, monkeypatch, server):
+    post = row("d1", 10001, "昵称A", int(datetime.datetime.now().timestamp()), "图", 4)
+    whole, later, withdrawn = png(100, 100), png(101, 100), png(102, 100)
+    cut, refused, busy, gone = links(post)
+    answers = {cut: ("image/png", whole, len(whole)), refused: 403, busy: 503}
+    answers[gone] = ("image/png", withdrawn, len(withdrawn))
+    answer_downloads(monkeypatch, answers)
+    monkeypatch.setitem(mirror_module.STANDINS, len(withdrawn), hashlib.sha256(withdrawn).hexdigest())
+    saved(server.folder, post, "p0.jpg").write_bytes(whole[:10])  # what an upload that was cut off has left
+    mirror = start(etm, FakeBot(), FakeQQ({"": ([post], "")}), saved=server.saved, upload=server.saved)
+    mirror.fetch_page()
+    mirror.save_new()
+    assert saved(server.folder, post, "p0.jpg").read_bytes() == whole
+    assert [saved(server.folder, post, f"p{n}.jpg").exists() for n in (1, 2, 3)] == [False] * 3
+    assert to_save() == [True]
+    answers[busy] = ("image/png", later, len(later))
+    mirror.save_new()
+    assert saved(server.folder, post, "p2.jpg").read_bytes() == later
+    assert to_save() == [False] and not any(server.copies.iterdir())
