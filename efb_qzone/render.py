@@ -39,7 +39,6 @@ class Media:
     kind: str  # "photo" or "video"
     url: str
     size: tuple[int, int] = (0, 0)  # width and height, of a video those of its cover; 0 when the feed has none
-    still: bool = False  # a video from among the pictures: the feed also has a still picture of it
     duration: int = 0  # a video's length in seconds; 0 when the feed does not know it
 
 
@@ -71,17 +70,17 @@ def face_html(code: str, faces: Faces) -> str:
     return f'<tg-emoji emoji-id="{escape(custom["custom_emoji_id"])}">{custom["emoji"]}</tg-emoji>'
 
 
-def videos(media_id: str, data: Json | None, still: bool = False) -> list[Media]:
+def videos(media_id: str, data: Json | None) -> list[Media]:
     """The video, if there is one. The feed does not have its size, but that of its cover, which has the same shape."""
     if not data or not (url := data.get("videourl")):
         return []
     cover = (data.get("coverurl") or {}).get("1") or {}
     size = (cover.get("width") or 0, cover.get("height") or 0)
-    return [Media(media_id, "video", url, size, still, round((data.get("videotime") or 0) / 1000))]
+    return [Media(media_id, "video", url, size, round((data.get("videotime") or 0) / 1000))]
 
 
-def photos(picdata: list[Json] | Json | None, prefix: str, stills: frozenset[str]) -> list[Media]:
-    """The pictures. One that holds a video gives the video, or its still picture if its id is in ``stills``."""
+def photos(picdata: list[Json] | Json | None, prefix: str) -> list[Media]:
+    """The pictures. One that holds a video gives the video."""
     if isinstance(picdata, dict):  # a share card has one picture
         picdata = [picdata]
     items: list[Media] = []
@@ -91,8 +90,7 @@ def photos(picdata: list[Json] | Json | None, prefix: str, stills: frozenset[str
         if url := full.get("url"):
             size = (full.get("width") or 0, full.get("height") or 0)
             item = Media(f"{prefix}{len(items)}", "photo", url, size)
-            video: list[Media] = [] if item.id in stills else videos(item.id, photo.get("videodata"), still=True)
-            items += video or [item]
+            items += videos(item.id, photo.get("videodata")) or [item]
     return items
 
 
@@ -128,12 +126,10 @@ def render(
     faces: Faces,
     dated: bool = False,
     dropped: frozenset[str] = frozenset(),
-    stills: frozenset[str] = frozenset(),
     documents: frozenset[str] = frozenset(),
 ) -> tuple[str, list[Media]]:
     """The HTML and its media, in the order of their places in it, for one feed row; ``dated`` starts it with the post's
-    time, ``dropped`` media show as a note, videos in ``stills`` show as their still picture, pictures in ``documents``
-    as files."""
+    time, ``dropped`` media show as a note, pictures in ``documents`` as files."""
     blocks: list[str] = []
     media: list[Media] = []
 
@@ -152,8 +148,8 @@ def render(
             blocks.append(f'<h3><a href="{escape(url)}">{title}</a></h3>' if url else f"<h3>{title}</h3>")
         if card.get("summary"):
             blocks.append(f"<p>{escape(card['summary'])}</p>")
-        add_media(photos(card.get("picdata"), "c", stills))
-    add_media(videos("v0", post.get("video")) + photos((post.get("pic") or {}).get("picdata"), "p", stills))
+        add_media(photos(card.get("picdata"), "c"))
+    add_media(videos("v0", post.get("video")) + photos((post.get("pic") or {}).get("picdata"), "p"))
     blocks.append(more_html(post.get("pic"), comm.get("curlikekey")))
 
     original = post.get("original") or {}
@@ -165,7 +161,7 @@ def render(
         cite = f"<cite>{escape(author)}</cite>" if author else ""
         tag = "blockquote expandable" if len(quote) > LONG_QUOTE else "blockquote"
         items = videos("ov0", original.get("cell_video"))
-        items += photos((original.get("cell_pic") or {}).get("picdata"), "o", stills)
+        items += photos((original.get("cell_pic") or {}).get("picdata"), "o")
         if quote.strip() in STAND_INS:
             body = f"<i>QQ 没有提供原动态的内容</i>{link_html(comm.get('orglikekey'))}"
         elif VISIBLE_RE.search(quote):

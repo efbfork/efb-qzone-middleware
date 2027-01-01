@@ -585,14 +585,12 @@ class Mirror:
         return True
 
     def topic(self, uin: int, name: str) -> QzoneAuthor:
-        """The poster with their topic and its pinned first message, made now if they are missing. When they rename, the
-        topic and that message take the new name. The main bot does all this, as it has the rights for it."""
+        """The poster with their topic and its pinned first message, made now if they are missing. The main bot does all
+        this, as it has the rights for it."""
         with connection_scope(DB):
             author = QzoneAuthor.get_or_none(QzoneAuthor.uin == uin)
         if author is None:
             author = self.create_topic(uin, name)
-        elif name not in (author.name, author.refused):
-            self.rename(author, name)
         if author.intro_id is None:
             try:
                 sent = self.hand_over_intro(author, author.name, message_thread_id=author.thread_id).result()
@@ -615,7 +613,7 @@ class Mirror:
                 author.save()
         return author
 
-    def create_topic(self, uin: int, name: str, refused: str | None = None) -> QzoneAuthor:
+    def create_topic(self, uin: int, name: str) -> QzoneAuthor:
         """Create the poster's topic, named by their QQ number if Telegram refuses ``name``. ETM's own method gives up
         after 5 minutes, but its row stays and would make a topic that nobody knows of: so this waits for the answer."""
         request = {"chat_id": self.chat, "name": name, "_send_mode": "blocking", "_required_sender_bot_id": "__main__"}
@@ -625,27 +623,11 @@ class Mirror:
             if name == str(uin):
                 raise
             log.warning("QQ Zone topic for %s could not have their nickname as its name: %s", uin, error)
-            return self.create_topic(uin, str(uin), refused=name)
+            return self.create_topic(uin, str(uin))
         with connection_scope(DB):
-            author = QzoneAuthor.create(uin=uin, name=name, refused=refused, thread_id=topic.message_thread_id)
+            author = QzoneAuthor.create(uin=uin, name=name, thread_id=topic.message_thread_id)
         time.sleep(TOPIC_GAP)
         return author
-
-    def rename(self, author: QzoneAuthor, name: str, refused: str | None = None) -> None:
-        """Rename the poster's topic, to their QQ number if Telegram refuses ``name``, and edit its first message."""
-        try:
-            self.bot_manager.edit_forum_topic(chat_id=self.chat, message_thread_id=author.thread_id, name=name)
-        except BadRequest as error:  # a timeout or network error goes up: the post waits and the rename is tried again
-            if "Topic_not_modified" not in str(error):
-                log.warning("QQ Zone topic %s could not be renamed: %s", author.thread_id, error)
-                if name != str(author.uin):
-                    self.rename(author, str(author.uin), refused=name)
-                return
-        if author.intro_id:
-            self.hand_over_intro(author, name, message_id=author.intro_id)
-        author.name, author.refused = name, refused
-        with connection_scope(DB):
-            author.save()
 
     def hand_over_intro(self, author: QzoneAuthor, name: str, **place: int) -> Future[TelegramMessage]:
         build = partial(render_intro, author.uin, name, self.chat_link(author.uin))
@@ -766,13 +748,13 @@ class Mirror:
         self, name: str, build: Build, copies: ExitStack, post: QzonePost | None
     ) -> tuple[str, list[InputMedia]]:
         """The HTML and its files: the saved ones, or else from their links. A file that cannot be had, or that is too
-        large together with the others, is left out; for a video from among the pictures its still picture is taken."""
+        large together with the others, is left out."""
         files: dict[str, InputMedia | None] = {}  # by media id; None if there is none to be had
-        stills, room = frozenset(), self.max_upload
+        room = self.max_upload
         while True:
             dropped = frozenset(key for key, file in files.items() if file is None)
             documents = frozenset(key for key, file in files.items() if isinstance(file, InputMediaDocument))
-            html, media = build(dropped=dropped, stills=stills, documents=documents)
+            html, media = build(dropped=dropped, documents=documents)
             missing = [item for item in media if item.id not in files]
             if not missing:
                 break
@@ -782,10 +764,6 @@ class Mirror:
                 size = file_size(file) if file else 0
                 if size > room:
                     file, size = None, 0
-                if not file and item.still:
-                    log.warning("QQ Zone %s: a video is sent as its still picture", name)
-                    stills |= {item.id}  # so that the next round gets the picture
-                    continue
                 room -= size
                 gifs = sum(isinstance(other, InputMediaAnimation) for other in files.values())
                 files[item.id] = upload(item, file, moving=gifs < MAX_GIFS) if file else None
