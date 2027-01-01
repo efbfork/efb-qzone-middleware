@@ -52,6 +52,9 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   only puts the saving off. A video link expires after 6 hours, though: a server that is away for longer costs those
   videos. A file for which QQ answers with an error or with its placeholder for a withdrawn one is not saved, with a
   warning in the log. Posts stored before `upload_url` was set are not saved.
+- A message that went without a file, for example a video over 50 MB, which is not downloaded for sending, is edited
+  once the post's files are saved (with `saved_url`). This too happens beside the sending. The edit can only upload a
+  video over 50 MB through a local Bot API server.
 - One message can upload 2000 MB if ETM sends through a local Bot API server (its flag `local_tdlib_api`), else 50 MB.
 - Telegram takes an uploaded picture only up to 10 MB, up to 10000 pixels in width and height together, and up to 20
   times as long as wide. A picture or GIF over one of these limits is uploaded as a document, which the message shows
@@ -152,8 +155,8 @@ upload_user: someone
 upload_password_file: ~/.config/qzone-upload   # as saved_password_file
 ```
 
-A `qzone_post` table made by an earlier version of the plugin needs a column before you update, with or without
-`upload_url`: `ALTER TABLE qzone_post ADD COLUMN to_save BOOLEAN;`
+A `qzone_post` table made by an earlier version needs columns before you update, with or without `upload_url`; see
+[Tables](#tables).
 
 ## Enable
 
@@ -175,7 +178,7 @@ database.
 
 | Table | Holds |
 |---|---|
-| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id`: 0 once ETM has it (older versions put the ID of the message here), -1 while its message waits to be edited, `error`: why it was left out (a post with any text here is not handed over), `dated`: whether its message starts with its time, `source`: `feed`, or `share` for a post from `keep_shared_post` that the feed has not given yet, `to_save`: true while its files are to be saved, false once they are, empty if the plugin does not save them |
+| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id`: 0 once ETM has it (older versions put the ID of the message here), -1 while its message waits to be edited, `error`: why it was left out (a post with any text here is not handed over), `dated`: whether its message starts with its time, `source`: `feed`, or `share` for a post from `keep_shared_post` that the feed has not given yet, `to_save`: true while its files are to be saved, false once they are, empty if the plugin does not save them, `lacks_file`: its message went without a file and has not been edited since |
 | `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `intro_id`, the pinned first message (0 if it is not known whether it arrived), and `pinned` once Telegram has answered the pin |
 | `qzone_fetch` | One row: the saved `cursor` and `stop_at` of the read under way, and `backfilled` once the first full read is done |
 
@@ -183,6 +186,8 @@ The plugin creates the tables on start if they are missing. It does not change t
 `qzone_post` is older, add the columns it lacks before you update:
 `ALTER TABLE qzone_post ADD COLUMN dated BOOLEAN;`
 `ALTER TABLE qzone_post ADD COLUMN source TEXT NOT NULL DEFAULT 'feed';`
+`ALTER TABLE qzone_post ADD COLUMN to_save BOOLEAN;`
+`ALTER TABLE qzone_post ADD COLUMN lacks_file BOOLEAN;`
 
 To have the messages of posts that are out written anew, as the posts would be sent now, for example when a missing
 file has been saved since:

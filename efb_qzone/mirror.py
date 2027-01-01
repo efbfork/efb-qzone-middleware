@@ -597,6 +597,27 @@ class Mirror:
                 post.to_save = False
                 with connection_scope(DB):
                     post.save(only=[QzonePost.to_save])
+        if self.saved:
+            self.edit_lacking()
+
+    def edit_lacking(self) -> None:
+        """Edit the messages that went without a file, such as a video too large to download, once the post's files are
+        saved and ETM's log has the message. Here and not by the sending, which would wait for the server."""
+        with connection_scope(DB):
+            saved = QzonePost.select().where(QzonePost.lacks_file, ~QzonePost.to_save, QzonePost.message_id == 0)
+            posts = list(saved.order_by(QzonePost.time))
+        for post in posts:
+            if self.stopped.is_set():
+                return
+            try:
+                if not self.edit(post):  # it still waits in ETM's queue: next time
+                    continue
+            except Exception as error:  # noqa: BLE001 - e.g. the server does not answer: next time
+                log.warning("QQ Zone post %s: its message is not edited yet (%s)", post.id, type(error).__name__)
+                continue
+            post.lacks_file = False
+            with connection_scope(DB):
+                post.save(only=[QzonePost.lacks_file])
 
     def save_post(self, post: QzonePost) -> bool:
         """Put the post's pictures and videos on the server; False if one of them is to be tried again."""
@@ -663,7 +684,7 @@ class Mirror:
         self.hand_over(author, build, post, message_thread_id=author.thread_id)
         post.message_id, post.dated = 0, late
         with connection_scope(DB):
-            post.save(only=[QzonePost.message_id, QzonePost.dated])
+            post.save(only=[QzonePost.message_id, QzonePost.dated, QzonePost.lacks_file])
         return True
 
     def edit_next(self) -> bool:
@@ -673,8 +694,19 @@ class Mirror:
         with connection_scope(DB):
             marked = QzonePost.select().where(QzonePost.source == "feed", QzonePost.message_id == EDIT)
             post = marked.order_by(QzonePost.time, QzonePost.id.desc()).first()
-            if post is None:
-                return False
+        if post is None:
+            return False
+        if not self.edit(post):  # it still waits in ETM's queue, or ETM has lost track of it
+            log.warning("QQ Zone post %s cannot be edited: ETM's log has no message of it", post.id)
+        post.message_id = 0
+        with connection_scope(DB):
+            post.save(only=[QzonePost.message_id])
+        return True
+
+    def edit(self, post: QzonePost) -> bool:
+        """Hand ETM an edit that writes the post's message as it would be sent now; False if ETM's log has no message of
+        the post."""
+        with connection_scope(DB):
             sent = (  # the newest one: ETM's log can still have a message of an earlier time the post was sent
                 MsgLog.select()
                 .where(MsgLog.slave_origin_uid == f"{SOURCE} {post.uin}", MsgLog.slave_message_id == post.key)
@@ -682,17 +714,13 @@ class Mirror:
                 .order_by(MsgLog.time.desc(nulls="LAST"))
                 .first()
             )
-        if sent is None:  # it still waits in ETM's queue, or ETM has lost track of it
-            log.warning("QQ Zone post %s cannot be edited: ETM's log has no message of it", post.id)
-        else:
-            message = int(sent.master_msg_id.split(".", 1)[1])
-            build = partial(render, json.loads(post.raw), self.qq.qq_face_map(), post.dated)
-            bot = sent.sender_bot_id or "__main__"  # only the bot that sent a message can edit it
-            self.hand_over(QzoneAuthor(uin=post.uin), build, post, message_id=message, _required_sender_bot_id=bot)
-            log.info("QQ Zone post %s: ETM has the edit of message %s", post.id, message)
-        post.message_id = 0
-        with connection_scope(DB):
-            post.save(only=[QzonePost.message_id])
+        if sent is None:
+            return False
+        message = int(sent.master_msg_id.split(".", 1)[1])
+        build = partial(render, json.loads(post.raw), self.qq.qq_face_map(), bool(post.dated))
+        bot = sent.sender_bot_id or "__main__"  # only the bot that sent a message can edit it
+        self.hand_over(QzoneAuthor(uin=post.uin), build, post, message_id=message, _required_sender_bot_id=bot)
+        log.info("QQ Zone post %s: ETM has the edit of message %s", post.id, message)
         return True
 
     @staticmethod
@@ -893,6 +921,8 @@ class Mirror:
                 files[item.id] = upload(item, file, moving=gifs < MAX_GIFS) if file else None
         if dropped:
             log.warning("QQ Zone %s is sent without %d of its %d media files", name, len(dropped), len(files))
+        if post:
+            post.lacks_file = bool(dropped)  # send_next keeps it
         # build leaves out the dropped ones, which are those without a file
         return html, [cast(InputMedia, files[item.id]) for item in media]
 

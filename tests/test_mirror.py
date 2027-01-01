@@ -1685,3 +1685,31 @@ def test_a_file_is_saved_whole_or_tried_again_until_qq_says_there_is_none(etm, m
     mirror.save_new()
     assert saved(server.folder, post, "p2.jpg").read_bytes() == later
     assert to_save() == [False] and not any(server.copies.iterdir())
+
+
+def test_a_message_that_went_without_a_file_gets_it_once_it_is_saved_and_the_message_is_out(etm, monkeypatch, server):
+    monkeypatch.setattr(mirror_module, "MAX_DOWNLOAD", 1000)
+    now = int(datetime.datetime.now().timestamp())
+    large, whole = row("d1", 10001, "昵称A", now, "大", 1), row("d2", 10001, "昵称A", now, "小", 1)
+    large["video"] = {"videourl": "https://photovideo.photo.qq.com/large.f20.mp4"}
+    video, small = MP4 + bytes(2000), png(100, 100)
+    answers = {link: ("image/png", small, len(small)) for link in links(large) + links(whole)}
+    answers[large["video"]["videourl"]] = ("video/mp4", video, len(video))
+    answer_downloads(monkeypatch, answers)
+    bot, qq = FakeBot(), FakeQQ({"": ([large, whole], "")})
+    bot.local = True  # ETM can upload what the mirror does not download
+    mirror = start(etm, bot, qq, saved=server.saved, upload=server.saved)
+    assert not mirror.fetch_page()
+    etm.manager.paused = True  # ETM does not get to send them yet
+    monkeypatch.setattr(mirror, "topic", lambda uin, name: QzoneAuthor(uin=uin, thread_id=77))
+    assert mirror.send_next() and mirror.send_next()
+    mirror.save_new()
+    assert to_save() == [False, False] and len(queued(etm.manager)) == 2  # no edit of what is not out
+    etm.manager.paused = False
+    settle(etm.manager)
+    assert [len(entry[4]) for entry in bot.sends] == [1, 1]  # the large video is missing in one
+    mirror.save_new()
+    mirror.save_new()
+    settle(etm.manager)
+    edits = [entry for entry in bot.log if entry[0] == "edit"]
+    assert len(edits) == 1 and edits[0][3]["v0"].input_file_content == video
