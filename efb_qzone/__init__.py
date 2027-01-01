@@ -41,10 +41,14 @@ class QzoneMirrorMiddleware(Middleware):
         if not config.get("enabled", True) or not config.get("chat"):
             log.info("QQ Zone mirror: turned off or no chat in %s; staying idle", path)
             return
-        saved = None
+        saved = upload = None
         if config.get("saved_url"):
             saved = Saved(config["saved_url"], config.get("saved_user") or "", config.get("saved_password_file") or "")
-        mirror = self.mirror = Mirror(int(config["chat"]), int(config.get("poll_interval", 600)), saved=saved)
+        if config.get("upload_url"):
+            login = config.get("upload_user") or "", config.get("upload_password_file") or ""
+            upload = Saved(config["upload_url"], *login)
+        chat, interval = int(config["chat"]), int(config.get("poll_interval", 600))
+        mirror = self.mirror = Mirror(chat, interval, saved=saved, upload=upload)
         # EFB does not tell middlewares that it stops, only channels, the master first. A post that ETM has but that is
         # not marked yet would be sent again after the restart.
         master = cast("TelegramChannel", coordinator.master)

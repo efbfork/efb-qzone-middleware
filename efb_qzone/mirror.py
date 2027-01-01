@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import hashlib
 import json
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 import urllib.request
@@ -33,7 +35,7 @@ from ehforwarderbot import MsgType, coordinator
 from ehforwarderbot.chat import GroupChat
 from ehforwarderbot.types import ChatID, MessageID, ModuleID
 from peewee import EXCLUDED, Database, fn
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 from PIL.GifImagePlugin import GifImageFile
 from telegram import InputFile, InputMedia, InputMediaAnimation, InputMediaDocument, InputMediaPhoto, InputMediaVideo
 from telegram import Message as TelegramMessage
@@ -135,6 +137,8 @@ def download(item: Media) -> bytes | None:
                 raise ValueError("not a whole file")  # length: announced, but not read
             if item.kind == "video" and data[4:8] != b"ftyp":  # the type that QQ announces can be wrong
                 raise ValueError("not a video")
+            if response.headers["retcode"] or hashlib.sha256(data).hexdigest() == STANDINS.get(len(data)):
+                raise ValueError("what stands for a withdrawn file")
             return data
     except Exception as error:  # noqa: BLE001 - a missing file becomes a note in the message
         log.info("QQ Zone media could not be downloaded (%s)", type(error).__name__)
@@ -154,6 +158,38 @@ def live(item: Media) -> bool:
             return not (answer.headers["retcode"] or standin(answer))
     except Exception:  # noqa: BLE001 - whatever is wrong with it, it does not give the file
         return False
+
+
+def copy_link(item: Media, file: BinaryIO) -> bool:
+    """Write the picture or video from its link into ``file``, whatever its size. False if QQ's answer is that there is
+    none to be had: it refuses the request, sends what stands for a withdrawn one, or sends another kind of file. Any
+    other failure goes up: the link may work later."""
+    try:
+        with open_link(item.url, timeout=60) as response:
+            if response.headers["retcode"]:
+                return False
+            shutil.copyfileobj(response, file)
+            if response.length:  # announced, but not read
+                raise ValueError("not a whole file")
+    except HTTPError as error:
+        error.close()
+        if error.code >= 500 or error.code == 429:
+            raise
+        return False
+    size = file.tell()
+    file.seek(0)
+    if size in STANDINS and hashlib.sha256(file.read()).hexdigest() == STANDINS[size]:
+        return False
+    file.seek(0)
+    if item.kind == "video":
+        return file.read(12)[4:8] == b"ftyp"
+    try:
+        Image.open(file)  # reads only its start
+    except UnidentifiedImageError:
+        return False
+    except Image.DecompressionBombError:  # more pixels than Pillow opens: a picture all the same
+        pass
+    return True
 
 
 def document_type(file: bytes | BinaryIO) -> str | None:
@@ -235,13 +271,46 @@ class Saved:
         self.request("HEAD", "").close()  # a server whose disk is not mounted has no folder either: 404 again
         return None
 
-    def request(self, method: str, path: str, start: int | None = None) -> HTTPResponse:
-        request = urllib.request.Request(f"{self.folder}{path}", method=method)
+    def keep(self, name: str, item: Media) -> bool:
+        """Put the picture or video from its link on the server as ``name``, unless it is there. False if it is not there
+        and QQ's answer is that there is none to be had; any other failure goes up."""
+        path = f"{name[:2]}/{name}"
+        there = self.size(path)  # asked first, so that QQ is not while the server does not answer
+        with TemporaryFile() as file:
+            if not copy_link(item, file):
+                return there > 0
+            size = file.seek(0, os.SEEK_END)
+            if there < size:  # it is missing, or an upload that was cut off has left a part of it
+                with contextlib.suppress(HTTPError):  # the folder is there; if it cannot be made, the upload fails
+                    self.request("MKCOL", f"{name[:2]}/").close()
+                file.seek(0)
+                self.request("PUT", path, data=file).close()
+                if self.size(path) != size:
+                    raise OSError("the server does not have the whole file")
+        return True
+
+    def size(self, path: str) -> int:
+        """The bytes of the file on the server; 0 if it has the folder but no such file."""
+        try:
+            with self.request("HEAD", path) as answer:
+                return int(answer.headers["Content-Length"])
+        except HTTPError as error:
+            error.close()
+            if error.code != 404:
+                raise
+        self.request("HEAD", "").close()  # as in open(): without its disk the server has no folder either
+        return 0
+
+    def request(self, method: str, path: str, start: int | None = None, data: BinaryIO | None = None) -> HTTPResponse:
+        request = urllib.request.Request(f"{self.folder}{path}", data, method=method)
+        if data is not None:  # else urllib sends it in chunks
+            request.add_header("Content-Length", str(os.fstat(data.fileno()).st_size))
         if start is not None:
             request.add_header("Range", f"bytes={start}-{start + PART - 1}")
         for header, value in self.login().items():
             request.add_unredirected_header(header, value)
-        return urllib.request.urlopen(request, timeout=30)
+        # the answer to an upload comes only when the server has written the file
+        return urllib.request.urlopen(request, timeout=30 if data is None else CALL_TIMEOUT)
 
     def login(self) -> dict[str, str]:
         """The request header with the login; none if the server asks for none."""
@@ -310,9 +379,10 @@ class Mirror:
         bot_manager: TelegramBotManager | None = None,
         qq: QQClient | None = None,
         saved: Saved | None = None,
+        upload: Saved | None = None,  # where the files of new posts are saved: the folder of ``saved``, for writing
     ) -> None:
         self.chat, self.poll_interval = chat, poll_interval
-        self.saved = saved
+        self.saved, self.upload = saved, upload
         self.bot_manager = bot_manager or cast("TelegramChannel", coordinator.master).bot_manager
         self._qq = qq
         self.handing_over = threading.Lock()  # held from the choice of a post until it is marked
@@ -338,6 +408,8 @@ class Mirror:
             log.exception("QQ Zone mirror could not prepare its tables; staying idle")
             return
         threading.Thread(target=self.send_loop, name="qzone mirror posts", daemon=True).start()
+        if self.upload:  # a thread of its own, so that the sending never waits for the server of saved files
+            threading.Thread(target=self.save_loop, name="qzone mirror files", daemon=True).start()
         self.fetch_loop()
 
     def stop(self) -> None:
@@ -441,7 +513,7 @@ class Mirror:
         elif state.stop_at is not None and min(row["comm"]["time"] for row in rows) <= state.stop_at:
             ended = "reached stored posts"
         with connection_scope(DB), database.atomic():
-            self.store(rows)
+            self.store(rows, to_save=True if self.upload else None)
             if ended and not state.backfilled:
                 self.log_backfill(ended)
                 state.backfilled = True
@@ -470,9 +542,9 @@ class Mirror:
             state.save()
 
     @staticmethod
-    def store(rows: list[Json], source: str = "feed") -> None:
-        """Store the posts that are not stored yet. One that is there from a share becomes the feed's when the feed gives
-        it, as if it were new."""
+    def store(rows: list[Json], source: str = "feed", to_save: bool | None = None) -> None:
+        """Store the posts that are not stored yet, with ``to_save`` if their files are to be saved. One that is there
+        from a share becomes the feed's when the feed gives it, as if it were new."""
         records = {}  # by key: PostgreSQL does not update a row twice in one statement
         for row in rows:
             key = row["comm"].get("ugckey") or row["comm"].get("feedskey")
@@ -480,11 +552,19 @@ class Mirror:
             if key and uin:
                 raw = json.dumps(row, ensure_ascii=False)
                 record = {"key": key, "uin": uin, "time": row["comm"]["time"], "raw": raw, "source": source}
+                record["to_save"] = to_save
                 records.setdefault(key, record)
         if records:
             QzonePost.insert_many(list(records.values())).on_conflict(
                 conflict_target=[QzonePost.key],
-                preserve=[QzonePost.uin, QzonePost.time, QzonePost.raw, QzonePost.source, QzonePost.error],
+                preserve=[
+                    QzonePost.uin,
+                    QzonePost.time,
+                    QzonePost.raw,
+                    QzonePost.source,
+                    QzonePost.error,
+                    QzonePost.to_save,
+                ],
                 where=(QzonePost.source == "share") & (EXCLUDED.source == "feed"),
             ).execute()
 
@@ -497,6 +577,77 @@ class Mirror:
             QzonePost.select().count(),
             datetime.datetime.fromtimestamp(oldest, datetime.UTC).isoformat() if oldest else "none",
         )
+
+    # Saving the files
+
+    def save_loop(self) -> None:
+        while True:
+            try:
+                self.save_new()
+            except Exception:  # e.g. the database is away
+                log.warning("QQ Zone files could not be saved; trying again later", exc_info=True)
+            if self.stopped.wait(self.poll_interval):
+                return
+
+    def save_new(self) -> None:
+        """Save the files of the posts marked ``to_save``, the oldest first, as their links expire first. A post keeps its
+        mark, over restarts too, until each of its files is on the server or QQ has answered that there is none."""
+        with connection_scope(DB):
+            marked = QzonePost.select(QzonePost.id, QzonePost.key, QzonePost.raw)
+            posts = list(marked.where(QzonePost.source == "feed", QzonePost.to_save).order_by(QzonePost.time))
+        for post in posts:
+            if self.stopped.is_set():
+                return
+            if self.save_post(post):
+                post.to_save = False
+                with connection_scope(DB):
+                    post.save(only=[QzonePost.to_save])
+        if self.saved:
+            self.edit_lacking()
+
+    def edit_lacking(self) -> None:
+        """Edit the messages that went without a file, such as a video too large to download, once the post's files are
+        saved and ETM's log has the message. Here and not by the sending, which would wait for the server. A message whose
+        lacking files are not there, or cannot be uploaded, is left as it is."""
+        assert self.upload  # save_loop runs only with it
+        with connection_scope(DB):
+            lacking = QzonePost.lacks_file.is_null(False)
+            saved = QzonePost.select().where(lacking, ~QzonePost.to_save, QzonePost.message_id == 0)
+            posts = list(saved.order_by(QzonePost.time))
+        for post in posts:
+            if self.stopped.is_set():
+                return
+            try:
+                name = hashlib.sha256(post.key.encode()).hexdigest()
+                paths = (f"{name[:2]}/{name}-{file}" for file in str(post.lacks_file).split(","))
+                there = any(0 < self.upload.size(path) <= self.max_upload for path in paths)
+                if there and not self.edit(post):  # it still waits in ETM's queue: next time
+                    continue
+            except Exception as error:  # noqa: BLE001 - e.g. the server does not answer: next time
+                log.warning("QQ Zone post %s: its message is not edited yet (%s)", post.id, type(error).__name__)
+                continue
+            post.lacks_file = None
+            with connection_scope(DB):
+                post.save(only=[QzonePost.lacks_file])
+
+    def save_post(self, post: QzonePost) -> bool:
+        """Put the post's pictures and videos on the server; False if one of them is to be tried again."""
+        assert self.upload  # save_loop runs only with it
+        try:
+            media = render(json.loads(post.raw), {})[1]
+        except Exception as error:  # noqa: BLE001 - it would fail each time
+            log.warning("QQ Zone post %s: its files cannot be saved: %r", post.id, error)
+            return True
+        name, done = hashlib.sha256(post.key.encode()).hexdigest(), True
+        for item in media:
+            try:
+                if not self.upload.keep(f"{name}-{item.id}.{EXTENSIONS[item.kind]}", item):
+                    log.warning("QQ Zone post %s: QQ does not give %s, so it is not saved", post.id, item.id)
+            except Exception as error:  # noqa: BLE001 - the server or the link does not answer
+                reason = error.code if isinstance(error, HTTPError) else type(error).__name__  # no address in the log
+                log.warning("QQ Zone post %s: %s is not saved yet (%s)", post.id, item.id, reason)
+                done = False
+        return done
 
     # Posting
 
@@ -544,7 +695,7 @@ class Mirror:
         self.hand_over(author, build, post, message_thread_id=author.thread_id)
         post.message_id, post.dated = 0, late
         with connection_scope(DB):
-            post.save(only=[QzonePost.message_id, QzonePost.dated])
+            post.save(only=[QzonePost.message_id, QzonePost.dated, QzonePost.lacks_file])
         return True
 
     def edit_next(self) -> bool:
@@ -554,8 +705,19 @@ class Mirror:
         with connection_scope(DB):
             marked = QzonePost.select().where(QzonePost.source == "feed", QzonePost.message_id == EDIT)
             post = marked.order_by(QzonePost.time, QzonePost.id.desc()).first()
-            if post is None:
-                return False
+        if post is None:
+            return False
+        if not self.edit(post):  # it still waits in ETM's queue, or ETM has lost track of it
+            log.warning("QQ Zone post %s cannot be edited: ETM's log has no message of it", post.id)
+        post.message_id = 0
+        with connection_scope(DB):
+            post.save(only=[QzonePost.message_id])
+        return True
+
+    def edit(self, post: QzonePost) -> bool:
+        """Hand ETM an edit that writes the post's message as it would be sent now; False if ETM's log has no message of
+        the post."""
+        with connection_scope(DB):
             sent = (  # the newest one: ETM's log can still have a message of an earlier time the post was sent
                 MsgLog.select()
                 .where(MsgLog.slave_origin_uid == f"{SOURCE} {post.uin}", MsgLog.slave_message_id == post.key)
@@ -563,17 +725,13 @@ class Mirror:
                 .order_by(MsgLog.time.desc(nulls="LAST"))
                 .first()
             )
-        if sent is None:  # it still waits in ETM's queue, or ETM has lost track of it
-            log.warning("QQ Zone post %s cannot be edited: ETM's log has no message of it", post.id)
-        else:
-            message = int(sent.master_msg_id.split(".", 1)[1])
-            build = partial(render, json.loads(post.raw), self.qq.qq_face_map(), post.dated)
-            bot = sent.sender_bot_id or "__main__"  # only the bot that sent a message can edit it
-            self.hand_over(QzoneAuthor(uin=post.uin), build, post, message_id=message, _required_sender_bot_id=bot)
-            log.info("QQ Zone post %s: ETM has the edit of message %s", post.id, message)
-        post.message_id = 0
-        with connection_scope(DB):
-            post.save(only=[QzonePost.message_id])
+        if sent is None:
+            return False
+        message = int(sent.master_msg_id.split(".", 1)[1])
+        build = partial(render, json.loads(post.raw), self.qq.qq_face_map(), bool(post.dated))
+        bot = sent.sender_bot_id or "__main__"  # only the bot that sent a message can edit it
+        self.hand_over(QzoneAuthor(uin=post.uin), build, post, message_id=message, _required_sender_bot_id=bot)
+        log.info("QQ Zone post %s: ETM has the edit of message %s", post.id, message)
         return True
 
     @staticmethod
@@ -672,8 +830,13 @@ class Mirror:
     def saved_files(self, copies: ExitStack, post: QzonePost | None, media: list[Media]) -> dict[str, BinaryIO]:
         """Copies of the post's saved pictures and videos, by media id. A file is named ``<sha256 of the post's
         key>-<media id>``, with the ending .jpg for a picture of any type and .mp4 for a video, and lies in a folder
-        named by the first two characters. If the server does not answer, the error goes up and the post waits."""
+        named by the first two characters. If the server does not answer, the error goes up and the post waits.
+
+        A post whose files the mirror saves itself is sent from its links, however old it is: sending it does not wait for
+        the server. What its message then lacks, it gets by an edit."""
         if not (self.saved and post):
+            return {}
+        if post.message_id is None and post.to_save is not None:
             return {}
         name = hashlib.sha256(post.key.encode()).hexdigest()
         others = CONNECTIONS - min(FETCHES, len(media))  # each file has a connection of its own
@@ -750,7 +913,7 @@ class Mirror:
         """The HTML and its files: the saved ones, or else from their links. A file that cannot be had, or that is too
         large together with the others, is left out."""
         files: dict[str, InputMedia | None] = {}  # by media id; None if there is none to be had
-        room = self.max_upload
+        room, lacking = self.max_upload, list[str]()
         while True:
             dropped = frozenset(key for key, file in files.items() if file is None)
             documents = frozenset(key for key, file in files.items() if isinstance(file, InputMediaDocument))
@@ -767,8 +930,12 @@ class Mirror:
                 room -= size
                 gifs = sum(isinstance(other, InputMediaAnimation) for other in files.values())
                 files[item.id] = upload(item, file, moving=gifs < MAX_GIFS) if file else None
+                if not file:
+                    lacking.append(f"{item.id}.{EXTENSIONS[item.kind]}")
         if dropped:
             log.warning("QQ Zone %s is sent without %d of its %d media files", name, len(dropped), len(files))
+        if post:
+            post.lacks_file = ",".join(lacking) or None  # send_next keeps it
         # build leaves out the dropped ones, which are those without a file
         return html, [cast(InputMedia, files[item.id]) for item in media]
 
