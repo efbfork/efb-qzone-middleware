@@ -47,8 +47,10 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   does not save files there itself.
 - One message can upload 2000 MB if ETM sends through a local Bot API server (its flag `local_tdlib_api`), else 50 MB.
 - Telegram takes an uploaded picture only up to 10 MB, up to 10000 pixels in width and height together, and up to 20
-  times as long as wide. A picture or GIF over one of these limits is uploaded as a document, which the message shows
-  below its other pictures.
+  times as long as wide. For a picture over a limit that is at most 3.5 times as long as wide, ETM makes a smaller copy,
+  a JPEG of at most 2560 pixels on its longer side, and only that copy is sent. Longer pictures, GIFs and pictures that
+  ETM cannot make smaller are uploaded as documents if they are over a limit. The message shows these below its other
+  pictures.
 - A GIF with more than one frame is sent as an animation, so that it moves in Telegram too. Telegram takes no GIF under
   10 KB as an animation in such a message, and at most 10 uploaded GIFs from a bot in 5 minutes, over all its chats. So
   a smaller GIF, and any after the tenth in a message, is sent as a still picture.
@@ -174,8 +176,9 @@ UPDATE qzone_post SET message_id = -1 WHERE message_id IS NOT NULL AND id IN (..
 
 The plugin puts an edit of each into ETM's queue, ahead of the posts it has not handed over yet, and sets
 `message_id` back to 0. No new message is sent. If a file that the message shows cannot be had any more, the edit puts
-the note in its place. A post that has no message in ETM's log is not edited: the plugin logs a warning and sets its
-`message_id` back to 0 too.
+the note in its place. A picture that the message shows as a document and that would now be sent as a smaller copy
+becomes a photo, so the message no longer has the file in its full size. A post that has no message in ETM's log is not
+edited: the plugin logs a warning and sets its `message_id` back to 0 too.
 
 With EFB stopped you can:
 
