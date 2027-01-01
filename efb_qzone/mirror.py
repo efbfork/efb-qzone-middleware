@@ -290,7 +290,7 @@ class Saved:
         return True
 
     def size(self, path: str) -> int:
-        """The bytes of the file on the server; 0 if it does not have it."""
+        """The bytes of the file on the server; 0 if it has the folder but no such file."""
         try:
             with self.request("HEAD", path) as answer:
                 return int(answer.headers["Content-Length"])
@@ -298,7 +298,8 @@ class Saved:
             error.close()
             if error.code != 404:
                 raise
-            return 0
+        self.request("HEAD", "").close()  # as in open(): without its disk the server has no folder either
+        return 0
 
     def request(self, method: str, path: str, start: int | None = None, data: BinaryIO | None = None) -> HTTPResponse:
         request = urllib.request.Request(f"{self.folder}{path}", data, method=method)

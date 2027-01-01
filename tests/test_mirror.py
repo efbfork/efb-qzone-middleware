@@ -1709,6 +1709,9 @@ def test_a_message_that_went_without_a_file_gets_it_once_it_is_saved_and_the_mes
     etm.manager.paused = False
     settle(etm.manager)
     assert [len(entry[4]) for entry in bot.sends] == [1, 1]  # the large video is missing in one
+    server.trouble = 404  # the server's disk is not mounted: the edit waits, it is not given up
+    mirror.save_new()
+    server.trouble = None
     mirror.save_new()
     mirror.save_new()
     settle(etm.manager)
