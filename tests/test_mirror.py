@@ -1650,7 +1650,7 @@ def to_save() -> list[bool | None]:
 
 
 def test_new_posts_are_sent_without_the_server_and_their_files_saved_when_it_answers(etm, monkeypatch, server):
-    post = row("d1", 10001, "昵称A", int(datetime.datetime.now().timestamp()), "图", 2)
+    post = row("d1", 10001, "昵称A", 50, "图", 2)  # an old post: it does not wait for the server either
     files = {url: png(width, 100) for width, url in enumerate(links(post), 100)}
     answer_downloads(monkeypatch, {url: ("image/png", data, len(data)) for url, data in files.items()})
     bot, qq = FakeBot(), FakeQQ({"": ([post], "")})
@@ -1674,6 +1674,7 @@ def test_a_file_is_saved_whole_or_tried_again_until_qq_says_there_is_none(etm, m
     answers[gone] = ("image/png", withdrawn, len(withdrawn))
     answer_downloads(monkeypatch, answers)
     monkeypatch.setitem(mirror_module.STANDINS, len(withdrawn), hashlib.sha256(withdrawn).hexdigest())
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 100)  # Pillow takes each picture here for a decompression bomb
     saved(server.folder, post, "p0.jpg").write_bytes(whole[:10])  # what an upload that was cut off has left
     mirror = start(etm, FakeBot(), FakeQQ({"": ([post], "")}), saved=server.saved, upload=server.saved)
     mirror.fetch_page()
@@ -1684,7 +1685,7 @@ def test_a_file_is_saved_whole_or_tried_again_until_qq_says_there_is_none(etm, m
     answers[busy] = ("image/png", later, len(later))
     mirror.save_new()
     assert saved(server.folder, post, "p2.jpg").read_bytes() == later
-    assert to_save() == [False] and not any(server.copies.iterdir())
+    assert to_save() == [False]
 
 
 def test_a_message_that_went_without_a_file_gets_it_once_it_is_saved_and_the_message_is_out(etm, monkeypatch, server):
@@ -1713,3 +1714,26 @@ def test_a_message_that_went_without_a_file_gets_it_once_it_is_saved_and_the_mes
     settle(etm.manager)
     edits = [entry for entry in bot.log if entry[0] == "edit"]
     assert len(edits) == 1 and edits[0][3]["v0"].input_file_content == video
+
+
+@pytest.mark.parametrize("why", ["refused", "withdrawn", "too large to upload"])
+def test_a_message_is_not_edited_if_no_file_that_it_lacks_can_be_had(etm, monkeypatch, server, why):
+    post = row("d1", 10001, "昵称A", 50, "图", 2)
+    good, bad = png(100, 100), gif(1)
+    first, second = links(post)
+    answers = {first: ("image/png", good, len(good)), second: ("image/gif", bad, len(bad))}
+    if why == "refused":
+        answers[second] = 403
+    elif why == "withdrawn":  # QQ answers with its placeholder
+        monkeypatch.setitem(mirror_module.STANDINS, len(bad), hashlib.sha256(bad).hexdigest())
+    else:
+        monkeypatch.setattr(Mirror, "max_upload", property(lambda self: len(good) + 1))
+    answer_downloads(monkeypatch, answers)
+    bot = FakeBot()
+    mirror = start(etm, bot, FakeQQ({"": ([post], "")}), saved=server.saved, upload=server.saved)
+    drain(mirror)
+    assert len(bot.sends[-1][4]) == 1  # the good picture only
+    mirror.save_new()
+    settle(mirror.bot_manager)
+    assert not [entry for entry in bot.log if entry[0] == "edit"]
+    assert [(p.to_save, p.lacks_file) for p in QzonePost.select()] == [(False, None)]

@@ -137,6 +137,8 @@ def download(item: Media) -> bytes | None:
                 raise ValueError("not a whole file")  # length: announced, but not read
             if item.kind == "video" and data[4:8] != b"ftyp":  # the type that QQ announces can be wrong
                 raise ValueError("not a video")
+            if response.headers["retcode"] or hashlib.sha256(data).hexdigest() == STANDINS.get(len(data)):
+                raise ValueError("what stands for a withdrawn file")
             return data
     except Exception as error:  # noqa: BLE001 - a missing file becomes a note in the message
         log.info("QQ Zone media could not be downloaded (%s)", type(error).__name__)
@@ -185,6 +187,8 @@ def copy_link(item: Media, file: BinaryIO) -> bool:
         Image.open(file)  # reads only its start
     except UnidentifiedImageError:
         return False
+    except Image.DecompressionBombError:  # more pixels than Pillow opens: a picture all the same
+        pass
     return True
 
 
@@ -602,20 +606,26 @@ class Mirror:
 
     def edit_lacking(self) -> None:
         """Edit the messages that went without a file, such as a video too large to download, once the post's files are
-        saved and ETM's log has the message. Here and not by the sending, which would wait for the server."""
+        saved and ETM's log has the message. Here and not by the sending, which would wait for the server. A message whose
+        lacking files are not there, or cannot be uploaded, is left as it is."""
+        assert self.upload  # save_loop runs only with it
         with connection_scope(DB):
-            saved = QzonePost.select().where(QzonePost.lacks_file, ~QzonePost.to_save, QzonePost.message_id == 0)
+            lacking = QzonePost.lacks_file.is_null(False)
+            saved = QzonePost.select().where(lacking, ~QzonePost.to_save, QzonePost.message_id == 0)
             posts = list(saved.order_by(QzonePost.time))
         for post in posts:
             if self.stopped.is_set():
                 return
             try:
-                if not self.edit(post):  # it still waits in ETM's queue: next time
+                name = hashlib.sha256(post.key.encode()).hexdigest()
+                paths = (f"{name[:2]}/{name}-{file}" for file in str(post.lacks_file).split(","))
+                there = any(0 < self.upload.size(path) <= self.max_upload for path in paths)
+                if there and not self.edit(post):  # it still waits in ETM's queue: next time
                     continue
             except Exception as error:  # noqa: BLE001 - e.g. the server does not answer: next time
                 log.warning("QQ Zone post %s: its message is not edited yet (%s)", post.id, type(error).__name__)
                 continue
-            post.lacks_file = False
+            post.lacks_file = None
             with connection_scope(DB):
                 post.save(only=[QzonePost.lacks_file])
 
@@ -821,11 +831,11 @@ class Mirror:
         key>-<media id>``, with the ending .jpg for a picture of any type and .mp4 for a video, and lies in a folder
         named by the first two characters. If the server does not answer, the error goes up and the post waits.
 
-        A new post whose files the mirror saves itself is sent from its links: they are hardly there yet, and it does not
-        wait for the server."""
+        A post whose files the mirror saves itself is sent from its links, however old it is: sending it does not wait for
+        the server. What its message then lacks, it gets by an edit."""
         if not (self.saved and post):
             return {}
-        if post.message_id is None and post.to_save is not None and time.time() - post.time < LATE:
+        if post.message_id is None and post.to_save is not None:
             return {}
         name = hashlib.sha256(post.key.encode()).hexdigest()
         others = CONNECTIONS - min(FETCHES, len(media))  # each file has a connection of its own
@@ -902,7 +912,7 @@ class Mirror:
         """The HTML and its files: the saved ones, or else from their links. A file that cannot be had, or that is too
         large together with the others, is left out."""
         files: dict[str, InputMedia | None] = {}  # by media id; None if there is none to be had
-        room = self.max_upload
+        room, lacking = self.max_upload, list[str]()
         while True:
             dropped = frozenset(key for key, file in files.items() if file is None)
             documents = frozenset(key for key, file in files.items() if isinstance(file, InputMediaDocument))
@@ -919,10 +929,12 @@ class Mirror:
                 room -= size
                 gifs = sum(isinstance(other, InputMediaAnimation) for other in files.values())
                 files[item.id] = upload(item, file, moving=gifs < MAX_GIFS) if file else None
+                if not file:
+                    lacking.append(f"{item.id}.{EXTENSIONS[item.kind]}")
         if dropped:
             log.warning("QQ Zone %s is sent without %d of its %d media files", name, len(dropped), len(files))
         if post:
-            post.lacks_file = bool(dropped)  # send_next keeps it
+            post.lacks_file = ",".join(lacking) or None  # send_next keeps it
         # build leaves out the dropped ones, which are those without a file
         return html, [cast(InputMedia, files[item.id]) for item in media]
 

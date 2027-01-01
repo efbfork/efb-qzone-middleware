@@ -39,8 +39,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   server (`saved_url`, see [Configure](#configure)). A saved file is used instead of the one from its link. If the
   server has the folder but not the file (404), the link is used. If the folder is missing too, for example because the
   server's disk is not mounted, the post waits and is tried again a minute later, for as long as that lasts. The same
-  goes for a server that does not answer, or answers with another error. It does not go for a post of the last hour whose
-  files the mirror saves itself: that post is sent from its links, without asking the server.
+  goes for a server that does not answer, or answers with another error. It does not go for a post whose files the mirror
+  saves itself: however old it is, it is sent from its links, without asking the server.
 - A saved file is `<first two characters of the name>/<name>` in that folder. Its name is
   `<SHA-256 of the post's key, in hexadecimal>-<place>`, with the ending `.jpg` for a picture of any type and `.mp4` for
   a video. The place is `v0` for the post's own video, `p0`, `p1` and so on for its pictures in the feed's order, `c0`
@@ -53,8 +53,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   videos. A file for which QQ answers with an error or with its placeholder for a withdrawn one is not saved, with a
   warning in the log. Posts stored before `upload_url` was set are not saved.
 - A message that went without a file, for example a video over 50 MB, which is not downloaded for sending, is edited
-  once the post's files are saved (with `saved_url`). This too happens beside the sending. The edit can only upload a
-  video over 50 MB through a local Bot API server.
+  once the post's files are saved, if one that it lacks is there (with `saved_url`). This too happens beside the sending.
+  The edit can only upload a video over 50 MB through a local Bot API server.
 - One message can upload 2000 MB if ETM sends through a local Bot API server (its flag `local_tdlib_api`), else 50 MB.
 - Telegram takes an uploaded picture only up to 10 MB, up to 10000 pixels in width and height together, and up to 20
   times as long as wide. A picture or GIF over one of these limits is uploaded as a document, which the message shows
@@ -178,7 +178,7 @@ database.
 
 | Table | Holds |
 |---|---|
-| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id`: 0 once ETM has it (older versions put the ID of the message here), -1 while its message waits to be edited, `error`: why it was left out (a post with any text here is not handed over), `dated`: whether its message starts with its time, `source`: `feed`, or `share` for a post from `keep_shared_post` that the feed has not given yet, `to_save`: true while its files are to be saved, false once they are, empty if the plugin does not save them, `lacks_file`: its message went without a file and has not been edited since |
+| `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id`: 0 once ETM has it (older versions put the ID of the message here), -1 while its message waits to be edited, `error`: why it was left out (a post with any text here is not handed over), `dated`: whether its message starts with its time, `source`: `feed`, or `share` for a post from `keep_shared_post` that the feed has not given yet, `to_save`: true while its files are to be saved, false once they are, empty if the plugin does not save them, `lacks_file`: the files its message went without, until the plugin has dealt with them |
 | `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `intro_id`, the pinned first message (0 if it is not known whether it arrived), and `pinned` once Telegram has answered the pin |
 | `qzone_fetch` | One row: the saved `cursor` and `stop_at` of the read under way, and `backfilled` once the first full read is done |
 
@@ -187,7 +187,7 @@ The plugin creates the tables on start if they are missing. It does not change t
 `ALTER TABLE qzone_post ADD COLUMN dated BOOLEAN;`
 `ALTER TABLE qzone_post ADD COLUMN source TEXT NOT NULL DEFAULT 'feed';`
 `ALTER TABLE qzone_post ADD COLUMN to_save BOOLEAN;`
-`ALTER TABLE qzone_post ADD COLUMN lacks_file BOOLEAN;`
+`ALTER TABLE qzone_post ADD COLUMN lacks_file TEXT;`
 
 To have the messages of posts that are out written anew, as the posts would be sent now, for example when a missing
 file has been saved since:
