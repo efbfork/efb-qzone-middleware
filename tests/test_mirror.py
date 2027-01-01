@@ -164,11 +164,6 @@ class FakeBot:
         self.log.append(("topic", thread, name))
         return ForumTopic(thread, name, 0)
 
-    def edit_forum_topic(self, chat_id, message_thread_id, name):
-        self.check_name(name)
-        self.log.append(("rename", message_thread_id, name))
-        return True
-
     def pin_chat_message(self, chat_id, message_id, disable_notification):
         if self.pin_errors:
             raise self.pin_errors.pop(0)
@@ -573,7 +568,7 @@ def test_restart_resumes_reading_and_sending(etm):
     assert len(bot.sends) == 3 + 4  # one first message per topic, then each post once
 
 
-def test_later_passes_read_new_posts_until_stored_ones_and_follow_renames(etm):
+def test_later_passes_read_new_posts_until_stored_ones_and_a_new_nickname_changes_no_topic(etm):
     qq = FakeQQ({"": ([A2], "c2"), "c2": ([A0], "")})
     bot = FakeBot()
     mirror = start(etm, bot, qq)
@@ -593,13 +588,8 @@ def test_later_passes_read_new_posts_until_stored_ones_and_follow_renames(etm):
     texts = [rich["html"] for _, _, _, rich, _ in bot.sends]
     assert [next(i for i, html in enumerate(texts) if f"新的第 {n} 条" in html) for n in (1, 2, 3)] == [3, 4, 5]
     (thread,) = [entry[1] for entry in bot.log if entry[0] == "topic"]
-    assert [entry for entry in bot.log if entry[0] == "rename"] == [("rename", thread, "新昵称")]
-    assert QzoneAuthor.get_by_id(10001).name == "新昵称"
-    kinds = [entry[0] for entry in bot.log]
-    assert kinds[:6] == ["topic", "send", "pin", "send", "send", "rename"]
-    assert sorted(kinds[6:]) == ["edit", "send", "send", "send"]
-    intro, edit = bot.sends[0], bot.log[kinds.index("edit")]
-    assert edit[1] == intro[2] and "<h3>昵称A</h3>" in intro[3]["html"] and "<h3>新昵称</h3>" in edit[2]["html"]
+    assert all(entry[1] == thread for entry in bot.sends) and QzoneAuthor.get_by_id(10001).name == "昵称A"
+    assert [entry[0] for entry in bot.log] == ["topic", "send", "pin"] + ["send"] * 5  # and no edit
 
 
 @pytest.mark.parametrize("failure", [None, Failed("Return Code:100")], ids=["refused", "failed"])
@@ -666,24 +656,13 @@ def test_a_topic_has_the_qq_number_as_its_name_if_telegram_refuses_the_nickname(
     bot = FakeBot()
     bot.refuse_names = {blank}
     drain(start(etm, bot, qq))
-    later = [row("d2", 10004, blank, 60, "D 的第二条")]
-    later += [row(f"a{n}", 10001, blank, 60 + n, f"A 改名后第 {n} 条") for n in (1, 2)]  # changes to such a nickname
-    qq.pages = {"": ([*later[::-1], A0], "")}
+    qq.pages = {"": ([row("d2", 10004, blank, 60, "D 的第二条"), A0], "")}
     drain(start(etm, bot, qq))  # after a restart
 
-    def names():
-        return [(entry[0], entry[2]) for entry in bot.log if entry[0] in ("topic", "rename", "refused")]
-
-    created = [("refused", blank), ("topic", "10004"), ("topic", "昵称A")]
-    renamed = [("refused", blank), ("rename", "10001")]
-    assert names() == created + renamed  # each refused once, not again with every later post
+    names = [(entry[0], entry[2]) for entry in bot.log if entry[0] in ("topic", "refused")]
+    assert names == [("refused", blank), ("topic", "10004"), ("topic", "昵称A")]  # refused once, not with each post
     assert "<h3>10004</h3>" in bot.sends[0][3]["html"]
-    assert len(bot.sends) == 2 + 5 and not QzonePost.select().where(QzonePost.message_id.is_null()).exists()
-
-    qq.pages = {"": ([row("d3", 10004, "昵称D", 70, "D 的第三条"), later[-1]], "")}
-    drain(start(etm, bot, qq))
-    assert names() == created + renamed + [("rename", "昵称D")]
-    assert [author.name for author in QzoneAuthor.select().order_by(QzoneAuthor.uin)] == ["10001", "昵称D"]
+    assert len(bot.sends) == 2 + 3 and not QzonePost.select().where(QzonePost.message_id.is_null()).exists()
 
 
 @pytest.mark.parametrize("refused", ["topic", "QQ：10001", "A 的第一条"], ids=["topic", "first message", "post"])
@@ -1070,7 +1049,7 @@ def test_a_post_that_etm_does_not_take_waits_and_nothing_is_left_of_its_files(et
     assert sent_by(bot) == [("k1", 1), ("p2", 1)] and len(bot.sends[0][4]) == 2
 
 
-def test_videos_among_the_pictures_are_sent_as_videos_or_else_as_their_still_pictures(etm, monkeypatch, server, caplog):
+def test_videos_among_the_pictures_are_sent_as_videos_or_else_noted_as_missing(etm, monkeypatch, server, caplog):
     def quoted(number):
         return {
             "cell_userinfo": {"user": {"uin": 10002, "nickname": "原作者"}},
@@ -1095,30 +1074,30 @@ def test_videos_among_the_pictures_are_sent_as_videos_or_else_as_their_still_pic
         (1, "p2.mp4", b"three"),
         (2, "p0.mp4", b"large"),
         (2, "p1.mp4", b"larger"),
-        (2, "p1.jpg", b"still"),
         (2, "v0.mp4", b"own"),
-        (4, "o0.jpg", b"still"),
     ):
         saved(server.folder, rows[time - 1], name).write_bytes(data)
     drain(mirror)
 
     posts = [(rich, files) for _, _, _, rich, files in bot.sends[1:]]  # after the topic's first message
-    kinds = [[item["media"]["type"] for item in rich["media"]] for rich, _ in posts]
-    assert kinds == [["video", "photo", "video"], ["video", "video", "photo"], ["video"], ["photo"]]
+    kinds = [[item["media"]["type"] for item in rich.get("media", [])] for rich, _ in posts]
+    assert kinds == [["video", "photo", "video"], ["video", "video"], ["video"], []]
     assert [{key: file.input_file_content for key, file in files.items()} for _, files in posts] == [
         {"p0": b"one", "p1": b"2", "p2": b"three"},
-        {"v0": b"own", "p0": b"large", "p1": b"still"},  # too large with all its videos
+        {"v0": b"own", "p0": b"large"},  # p1 is too large with the other videos
         {"o0": MP4},  # not saved, but its link works
-        {"o0": b"still"},
+        {},
     ]
+    note = "<p><i>[1 个图片或视频无法加载]</i></p>"
+    assert [note in rich["html"] for rich, _ in posts] == [False, True, False, True]
     assert [rich["html"].split("</p>", 1)[1] for rich, _ in posts[2:]] == [  # after the time
         '<blockquote>[视频]<cite>原作者</cite></blockquote><video src="tg://video?id=o0"></video>',
-        '<blockquote>[图片]<cite>原作者</cite></blockquote><img src="tg://photo?id=o0"/>',
+        f"<blockquote>[视频]<cite>原作者</cite></blockquote>{note}",  # to be had from nowhere
     ]
     ids = [post.id for post in QzonePost.select().order_by(QzonePost.time)]
-    assert warnings(caplog, "still picture") == [
-        f"QQ Zone post {ids[1]}: a video is sent as its still picture",  # too large with the others
-        f"QQ Zone post {ids[3]}: a video is sent as its still picture",  # to be had from nowhere
+    assert warnings(caplog, "is sent without")[1:] == [  # after that of the topic's first message
+        f"QQ Zone post {ids[1]} is sent without 1 of its 3 media files",
+        f"QQ Zone post {ids[3]} is sent without 1 of its 1 media files",
     ]
 
 
@@ -1366,7 +1345,7 @@ def test_a_persons_posts_arrive_in_order_whichever_bot_sends_them(etm, monkeypat
 
     for bot in (main, other):
         bot.do_api_request = slowly(bot, bot.do_api_request)
-    mirror, handed = start(etm, main, qq := FakeQQ({"": (rows[::-1], "")}), saved=server.saved), []
+    mirror, handed = start(etm, main, FakeQQ({"": (rows[::-1], "")}), saved=server.saved), []
     take = etm.manager._enqueue_requests
 
     def enqueue(requests, db_log_context):
@@ -1384,11 +1363,6 @@ def test_a_persons_posts_arrive_in_order_whichever_bot_sends_them(etm, monkeypat
     arrived = [("p1", 1), ("p3", 1), ("p4", 2), ("p7", 2), ("p8", 2), ("p9", 2)]  # ETM stays with the other bot
     assert [entry for entry in sent_by(main) if entry[0] not in ("p2", "p6")] == arrived
     assert queued(etm.manager) == [("p5", True)] and floods == {main: [], other: []}
-
-    etm.manager._enqueue_requests = take
-    qq.pages[""] = ([row("p10", 11, "新昵称", 10, "说说")], "")
-    drain(mirror)
-    assert sent_by(main)[-1] == ("p10", 2) and main.senders[1] == 1  # the main bot has edited the first message
 
 
 def test_a_marked_post_is_kept_back_until_the_mark_is_gone(etm, monkeypatch):
@@ -1508,7 +1482,7 @@ def test_posts_go_on_if_nobody_knows_whether_the_first_message_arrived(etm, capl
 
     qq.pages = {"": ([row("p2", 11, "新昵称", 2, "说说"), *posts(11, 1)], "")}
     drain(start(etm, bot, qq))  # after a restart, with a new nickname
-    assert [entry[0] for entry in bot.log] == ["topic", "send", "rename", "send"] and len(tries) == 2
+    assert [entry[0] for entry in bot.log] == ["topic", "send", "send"] and len(tries) == 2
 
 
 @pytest.fixture

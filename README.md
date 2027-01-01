@@ -21,7 +21,7 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   another order.
 - ETM chooses the bot for each post: the auxiliary bot that sent the poster's last one, else the main bot, else another
   auxiliary bot. It passes over a bot that is disabled, not in the group, or told by Telegram to wait. Topics, their
-  first messages, pins and the edits of these are left to the main bot. A post is edited by the bot that sent it.
+  first messages and pins are left to the main bot. A post is edited by the bot that sent it.
 - ETM records each post in its message log, under the chat `qzone.mirror <QQ number>` and the post's key. The ID of the
   Telegram message is only there.
 - A post handed over more than an hour after it was posted starts with its time in Beijing time (`YYYY-MM-DD HH:MM:SS`,
@@ -30,8 +30,8 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   refuses the nickname (for example one of invisible characters). The topic's first message is sent 10 seconds later, as
   Telegram may refuse a message in a topic that it has just made, and is pinned. It shows their avatar, nickname, QQ
   number and a link to the bridged chat with them (for a linked group without topics, to their newest message there), or
-  says that there is none. When the nickname changes, the topic is renamed and its first message edited to match. No
-  post is handed over until Telegram has answered to a new topic, its first message, its pin or its new name.
+  says that there is none. Both keep their name when the nickname changes later. No post is handed over until Telegram
+  has answered to a new topic, its first message and its pin.
 - The plugin downloads the pictures and videos and uploads them; Telegram gets no links to QQ. A file that cannot be
   downloaded, or that is too large together with the others, is left out, with a note in the message and a warning in
   the log. A file that Telegram refuses is left out by ETM, and only ETM's log says so.
@@ -60,8 +60,7 @@ EFB middleware that mirrors your QQ Zone friend feed into a Telegram forum group
   memory. What the plugin downloads from QQ it keeps in memory, up to 50 MB a file. ETM keeps its copy on the disk until
   the message is sent, so the disk needs room for the files of all posts that wait, for example after the first full
   read.
-- A picture that holds a video is sent as that video, from the saved file or else downloaded from its link. If neither
-  works, its still picture is sent, which can be saved under the same place.
+- A picture that holds a video is sent as that video, from the saved file or else downloaded from its link.
 - A post that Telegram refuses is held by ETM with its files and Telegram's reason, and the later posts go on. ETM's
   `docs/delivery-recovery.md` says how to look at held messages. If Telegram's answer to a post is lost, ETM sends it
   once more, so it may come twice. If the second answer is lost too, ETM holds it.
@@ -158,11 +157,12 @@ database.
 | Table | Holds |
 |---|---|
 | `qzone_post` | One row per post: `key`, `uin`, `time`, `raw` (the post as QQ Zone sent it), `message_id`: 0 once ETM has it (older versions put the ID of the message here), -1 while its message waits to be edited, `error`: why it was left out (a post with any text here is not handed over), `dated`: whether its message starts with its time, `source`: `feed`, or `share` for a post from `keep_shared_post` that the feed has not given yet |
-| `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `refused`: the nickname Telegram refused as the name, `intro_id`, the pinned first message (0 if it is not known whether it arrived), and `pinned` once Telegram has answered the pin |
+| `qzone_author` | One row per poster: `uin`, the topic `name` and `thread_id`, `intro_id`, the pinned first message (0 if it is not known whether it arrived), and `pinned` once Telegram has answered the pin |
 | `qzone_fetch` | One row: the saved `cursor` and `stop_at` of the read under way, and `backfilled` once the first full read is done |
 
-The plugin creates the tables on start if they are missing (and adds the columns `dated` and `refused` to older ones).
-It does not add `source`, and neither reads nor sends without it. If your table is older, add it before you update:
+The plugin creates the tables on start if they are missing. It does not change tables that are there. If your
+`qzone_post` is older, add the columns it lacks before you update:
+`ALTER TABLE qzone_post ADD COLUMN dated BOOLEAN;`
 `ALTER TABLE qzone_post ADD COLUMN source TEXT NOT NULL DEFAULT 'feed';`
 
 To have the messages of posts that are out written anew, as the posts would be sent now, for example when a missing
